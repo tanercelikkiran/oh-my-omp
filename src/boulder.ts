@@ -1,0 +1,369 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { appendNotepad, normalizeSlug } from "./notepads.ts";
+import type {
+  BoulderState,
+  MomusVerdict,
+  ParsedPlan,
+  PlanTaskItem,
+  PlanValidationResult,
+} from "./omp-types.ts";
+
+export function getSisyphusDir(cwd: string): string {
+  return path.join(cwd, ".sisyphus");
+}
+
+export function getPlansDir(cwd: string): string {
+  return path.join(getSisyphusDir(cwd), "plans");
+}
+
+export function getPlanFilePath(cwd: string, slug: string): string {
+  return path.join(getPlansDir(cwd), `${normalizeSlug(slug)}.md`);
+}
+
+export function getBoulderFilePath(cwd: string): string {
+  return path.join(getSisyphusDir(cwd), "boulder.json");
+}
+
+export function loadBoulderState(cwd: string): BoulderState | undefined {
+  const filePath = getBoulderFilePath(cwd);
+  if (!fs.existsSync(filePath)) return undefined;
+  try {
+    const raw = fs.readFileSync(filePath, "utf8");
+    const parsed = JSON.parse(raw) as Partial<BoulderState>;
+    if (!parsed || typeof parsed.activePlanSlug !== "string" || !parsed.activePlanSlug) {
+      return undefined;
+    }
+    return {
+      activePlanSlug: parsed.activePlanSlug,
+      planPath:
+        typeof parsed.planPath === "string" && parsed.planPath
+          ? parsed.planPath
+          : path.join(".sisyphus", "plans", `${parsed.activePlanSlug}.md`),
+      status: parsed.status ?? "draft",
+      momusVerdict: parsed.momusVerdict ?? "PENDING",
+      momusNotes: parsed.momusNotes,
+      startedAt: parsed.startedAt ?? new Date().toISOString(),
+      updatedAt: parsed.updatedAt ?? new Date().toISOString(),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+export function saveBoulderState(cwd: string, state: BoulderState): string {
+  const dir = getSisyphusDir(cwd);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  const filePath = getBoulderFilePath(cwd);
+  const next: BoulderState = {
+    ...state,
+    updatedAt: new Date().toISOString(),
+  };
+  fs.writeFileSync(filePath, `${JSON.stringify(next, null, 2)}\n`, "utf8");
+  return filePath;
+}
+
+export function resolvePlanAbsolutePath(cwd: string, state: BoulderState): string {
+  if (path.isAbsolute(state.planPath)) return state.planPath;
+  const fromRelative = path.join(cwd, state.planPath);
+  if (fs.existsSync(fromRelative)) return fromRelative;
+  return getPlanFilePath(cwd, state.activePlanSlug);
+}
+
+export function parsePlanMarkdown(content: string): ParsedPlan {
+  const lines = content.split(/\r?\n/);
+  let title = "Untitled Plan";
+  const sections: Record<string, string> = {};
+  let currentSection = "";
+  const sectionLines: Record<string, string[]> = {};
+  const tasks: PlanTaskItem[] = [];
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i] ?? "";
+    const h1 = /^#\s+(.+)$/.exec(line);
+    if (h1 && title === "Untitled Plan") {
+      title = h1[1].trim();
+      continue;
+    }
+
+    const h2 = /^##\s+(.+)$/.exec(line);
+    if (h2) {
+      currentSection = h2[1].trim().toLowerCase();
+      if (!sectionLines[currentSection]) {
+        sectionLines[currentSection] = [];
+      }
+      continue;
+    }
+
+    if (currentSection) {
+      sectionLines[currentSection]?.push(line);
+    }
+
+    const checkbox = /^\s*[-*]\s+\[([ xX])\]\s+(.+)$/.exec(line);
+    if (checkbox) {
+      const checked = checkbox[1].toLowerCase() === "x";
+      const text = checkbox[2].trim();
+      const catMatch = /\[category:\s*([a-z0-9_-]+)\]/i.exec(text);
+      const agentMatch = /\[agent:\s*([a-z0-9_-]+)\]/i.exec(text);
+      tasks.push({
+        index: tasks.length + 1,
+        line: i + 1,
+        checked,
+        text,
+        category: catMatch?.[1]?.toLowerCase(),
+        agent: agentMatch?.[1]?.toLowerCase(),
+      });
+    }
+  }
+
+  for (const [key, arr] of Object.entries(sectionLines)) {
+    sections[key] = arr.join("\n").trim();
+  }
+
+  const goalSummary =
+    sections["context"] ||
+    sections["context & goal"] ||
+    sections["goal"] ||
+    sections["objective"] ||
+    "";
+  const guardrailsSummary =
+    sections["guardrails"] ||
+    sections["constraints"] ||
+    sections["invariants"] ||
+    "";
+  const verificationSummary =
+    sections["verification"] ||
+    sections["acceptance criteria"] ||
+    sections["testing"] ||
+    "";
+
+  const completedSteps = tasks.filter((t) => t.checked).length;
+
+  return {
+    title,
+    goalSummary,
+    guardrailsSummary,
+    verificationSummary,
+    sections,
+    tasks,
+    completedSteps,
+    totalSteps: tasks.length,
+  };
+}
+
+export function validatePlanMarkdown(content: string): PlanValidationResult {
+  const parsed = parsePlanMarkdown(content);
+  const errors: string[] = [];
+  const warnings: string[] = [];
+
+  if (!parsed.title || parsed.title === "Untitled Plan") {
+    errors.push("Plan eksik `# <Başlık>` içeriyor.");
+  }
+  if (!parsed.goalSummary) {
+    errors.push("`## Context` (veya `## Goal`) bölümü zorunludur ve boş olamaz.");
+  }
+  if (!parsed.guardrailsSummary) {
+    errors.push("`## Guardrails` (kapsam dışı kurallar / sınırlar) bölümü zorunludur.");
+  }
+  if (!parsed.verificationSummary) {
+    errors.push("`## Verification` (çalıştırılacak test/doğrulama komutları) bölümü zorunludur.");
+  }
+  if (parsed.totalSteps === 0) {
+    errors.push("En az 1 adet `- [ ] <somut adım>` görev satırı içermelidir.");
+  }
+
+  for (const task of parsed.tasks) {
+    if (/\b(TODO|TBD|FIXME|\?\?\?)\b/i.test(task.text)) {
+      errors.push(`Adım ${task.index} belirsiz placeholder içeriyor (TODO/TBD): "${task.text}"`);
+    }
+    if (task.text.length < 15) {
+      warnings.push(`Adım ${task.index} çok kısa; dosya yolu veya doğrulama kriteri ekleyin.`);
+    }
+  }
+
+  return {
+    valid: errors.length === 0,
+    errors,
+    warnings,
+    totalSteps: parsed.totalSteps,
+    completedSteps: parsed.completedSteps,
+  };
+}
+
+export function writeBoulderPlan(
+  cwd: string,
+  rawSlug: string,
+  markdownContent: string,
+): { slug: string; planPath: string; validation: PlanValidationResult; state: BoulderState } {
+  const slug = normalizeSlug(rawSlug);
+  const validation = validatePlanMarkdown(markdownContent);
+  if (!validation.valid) {
+    throw new Error(`Plan format validation failed:\n- ${validation.errors.join("\n- ")}`);
+  }
+
+  const plansDir = getPlansDir(cwd);
+  if (!fs.existsSync(plansDir)) {
+    fs.mkdirSync(plansDir, { recursive: true });
+  }
+  const absPlanPath = getPlanFilePath(cwd, slug);
+  const normalized = markdownContent.endsWith("\n") ? markdownContent : `${markdownContent}\n`;
+  fs.writeFileSync(absPlanPath, normalized, "utf8");
+
+  const relPath = path.join(".sisyphus", "plans", `${slug}.md`).replace(/\\/g, "/");
+  const existing = loadBoulderState(cwd);
+  const state: BoulderState = {
+    activePlanSlug: slug,
+    planPath: relPath,
+    status: "ready",
+    momusVerdict: "PENDING",
+    momusNotes: undefined,
+    startedAt: existing?.activePlanSlug === slug ? existing.startedAt : new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  };
+  saveBoulderState(cwd, state);
+
+  return { slug, planPath: absPlanPath, validation, state };
+}
+
+export function setMomusVerdict(
+  cwd: string,
+  verdict: MomusVerdict,
+  notes: string,
+): BoulderState {
+  const state = loadBoulderState(cwd);
+  if (!state) {
+    throw new Error("Aktif bir boulder planı bulunamadı. Önce `omo_boulder(action='init')` çalıştırın.");
+  }
+  const next: BoulderState = {
+    ...state,
+    momusVerdict: verdict,
+    momusNotes: notes.trim() || undefined,
+    status: verdict === "APPROVED" && state.status === "draft" ? "ready" : state.status,
+    updatedAt: new Date().toISOString(),
+  };
+  saveBoulderState(cwd, next);
+  appendNotepad(
+    cwd,
+    state.activePlanSlug,
+    verdict === "APPROVED" ? "decisions" : "issues",
+    `Momus audit verdict: **${verdict}**\n${notes.trim()}`,
+    "momus",
+  );
+  return next;
+}
+
+export function checkPlanStep(
+  cwd: string,
+  stepIndex: number,
+  evidenceNote: string,
+  authorRole = "atlas",
+): { parsed: ParsedPlan; state: BoulderState; stepText: string } {
+  if (!evidenceNote || evidenceNote.trim().length < 5) {
+    throw new Error(
+      "Adımı tamamlamadan önce doğrulama kanıtı (çalıştırılan komut, test veya dosya doğrulaması) belirtmelisiniz.",
+    );
+  }
+  const state = loadBoulderState(cwd);
+  if (!state) {
+    throw new Error("Aktif boulder planı bulunamadı.");
+  }
+  const absPath = resolvePlanAbsolutePath(cwd, state);
+  if (!fs.existsSync(absPath)) {
+    throw new Error(`Plan dosyası bulunamadı: ${absPath}`);
+  }
+
+  const raw = fs.readFileSync(absPath, "utf8");
+  const eol = raw.includes("\r\n") ? "\r\n" : "\n";
+  const lines = raw.split(/\r?\n/);
+  const parsedBefore = parsePlanMarkdown(raw);
+  const target = parsedBefore.tasks.find((t) => t.index === stepIndex);
+  if (!target) {
+    throw new Error(
+      `Geçersiz adım numarası: ${stepIndex} (toplam ${parsedBefore.totalSteps} adım var).`,
+    );
+  }
+
+  const lineIdx = target.line - 1;
+  const line = lines[lineIdx] ?? "";
+  lines[lineIdx] = line.replace(/^(\s*[-*]\s+\[)[ xX](\])/, "$1x$2");
+  const nextRaw = lines.join(eol);
+  fs.writeFileSync(absPath, nextRaw, "utf8");
+
+  appendNotepad(
+    cwd,
+    state.activePlanSlug,
+    "learnings",
+    `Step ${stepIndex} completed: ${target.text}\nEvidence: ${evidenceNote.trim()}`,
+    authorRole,
+  );
+
+  const parsedAfter = parsePlanMarkdown(nextRaw);
+  const remaining = parsedAfter.totalSteps - parsedAfter.completedSteps;
+  const nextState: BoulderState = {
+    ...state,
+    status: remaining === 0 ? "completed" : "in_progress",
+    updatedAt: new Date().toISOString(),
+  };
+  saveBoulderState(cwd, nextState);
+
+  return {
+    parsed: parsedAfter,
+    state: nextState,
+    stepText: target.text,
+  };
+}
+
+export interface PlanListEntry {
+  slug: string;
+  title: string;
+  filePath: string;
+  completedSteps: number;
+  totalSteps: number;
+  isActive: boolean;
+}
+
+export function listPlans(cwd: string): PlanListEntry[] {
+  const dir = getPlansDir(cwd);
+  if (!fs.existsSync(dir)) return [];
+  const active = loadBoulderState(cwd);
+  const entries = fs.readdirSync(dir, { withFileTypes: true });
+  const results: PlanListEntry[] = [];
+
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.endsWith(".md")) continue;
+    const slug = entry.name.slice(0, -3);
+    const filePath = path.join(dir, entry.name);
+    try {
+      const content = fs.readFileSync(filePath, "utf8");
+      const parsed = parsePlanMarkdown(content);
+      results.push({
+        slug,
+        title: parsed.title,
+        filePath,
+        completedSteps: parsed.completedSteps,
+        totalSteps: parsed.totalSteps,
+        isActive: active?.activePlanSlug === slug,
+      });
+    } catch {
+      // Ignore unreadable plan files
+    }
+  }
+  return results.sort((a, b) => a.slug.localeCompare(b.slug));
+}
+
+export function readActiveBoulderSnapshot(cwd: string): {
+  state?: BoulderState;
+  parsed?: ParsedPlan;
+  nextPending?: PlanTaskItem;
+} {
+  const state = loadBoulderState(cwd);
+  if (!state) return {};
+  const absPath = resolvePlanAbsolutePath(cwd, state);
+  if (!fs.existsSync(absPath)) return { state };
+  const raw = fs.readFileSync(absPath, "utf8");
+  const parsed = parsePlanMarkdown(raw);
+  const nextPending = parsed.tasks.find((t) => !t.checked);
+  return { state, parsed, nextPending };
+}

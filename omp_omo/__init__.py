@@ -1,0 +1,3 @@
+"""omp-omo: Classic Oh My OpenAgent harness installer & CLI for Oh My Pi (omp)."""
+
+__version__ = "0.1.0"

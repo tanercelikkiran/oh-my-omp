@@ -1,0 +1,11 @@
+node_modules/
+.DS_Store
+*.log
+.sisyphus/
+omp_omo/bundle/
+build/
+*.egg-info/
+*.tgz
+wheels/
+__pycache__/
+*.pyc

@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install devDependencies
+        run: bun install
+
+      - name: Build extension bundle
+        run: bun run build
+
+      - name: Typecheck
+        run: bunx tsc --noEmit
+
+      - name: Runtime load smoke check
+        run: |
+          bun -e '
+          import ompOmo from "./dist/index.js";
+          const tools = [], hooks = [], commands = [];
+          const mk = () => { const s = { optional: () => s, describe: () => s }; return s; };
+          ompOmo({
+            zod: { object: mk, string: mk, number: mk, boolean: mk, enum: mk },
+            registerTool(t) { tools.push(t.name); },
+            on(ev) { hooks.push(ev); },
+            registerCommand(name) { commands.push(name); },
+            getAllTools() { return []; },
+            getActiveTools() { return []; },
+            setActiveTools: async () => {},
+            setModel: async () => true,
+            setThinkingLevel() {},
+            getThinkingLevel() { return undefined; },
+            appendEntry() {},
+            sendUserMessage: async () => {},
+          });
+          if (tools.length !== 3 || hooks.length !== 8 || commands.length !== 12) {
+            throw new Error(`Unexpected counts: tools=${tools.length} hooks=${hooks.length} commands=${commands.length}`);
+          }
+          console.log("Runtime load check OK:", { tools, hooks, commands });
+          '
+
+      - name: Verify Node & Python CLIs and npm pack
+        run: |
+          node ./bin/omp-omo.mjs status
+          python -m omp_omo status
+          npm pack --dry-run

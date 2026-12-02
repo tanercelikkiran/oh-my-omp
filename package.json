@@ -1,0 +1,85 @@
+{
+  "name": "omp-omo",
+  "version": "0.1.0",
+  "description": "Classic Oh My OpenAgent (Sisyphus, Prometheus, Atlas, Hephaestus + specialist roster & categories) orchestration harness for Oh My Pi (omp), optimized for vLLM and llama.cpp.",
+  "type": "module",
+  "license": "MIT",
+  "main": "./dist/index.js",
+  "bin": {
+    "omp-omo": "./bin/omp-omo.mjs"
+  },
+  "files": [
+    "dist",
+    "src",
+    "agents",
+    "bin",
+    "README.md",
+    "LICENSE"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tanercelikkiran/omp-omo.git"
+  },
+  "homepage": "https://github.com/tanercelikkiran/omp-omo#readme",
+  "bugs": {
+    "url": "https://github.com/tanercelikkiran/omp-omo/issues"
+  },
+  "scripts": {
+    "build": "bun ./scripts/build.mjs",
+    "prepack": "bun ./scripts/build.mjs",
+    "version:bump": "node ./scripts/bump-version.mjs",
+    "verify": "powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/verify.ps1"
+  },
+  "omp": {
+    "name": "omp-omo",
+    "version": "0.1.0",
+    "description": "Classic Oh My OpenAgent multi-agent discipline workflow (Prometheus -> Momus -> Atlas/Sisyphus) for Oh My Pi with /omo-models auto-discovery routing.",
+    "extensions": [
+      "./dist/index.js"
+    ],
+    "settings": {
+      "startupRole": {
+        "type": "enum",
+        "values": [
+          "off",
+          "sisyphus",
+          "prometheus",
+          "hephaestus",
+          "atlas"
+        ],
+        "default": "sisyphus",
+        "env": "OMP_OMO_STARTUP_ROLE",
+        "description": "Initial mode when omp starts ('off' keeps native omp until /plan, /ulw, or /sisyphus is called)"
+      }
+    }
+  },
+  "pi": {
+    "extensions": [
+      "./dist/index.js"
+    ]
+  },
+  "peerDependencies": {
+    "@oh-my-pi/pi-coding-agent": "*"
+  },
+  "peerDependenciesMeta": {
+    "@oh-my-pi/pi-coding-agent": {
+      "optional": true
+    }
+  },
+  "keywords": [
+    "oh-my-pi",
+    "omp",
+    "oh-my-openagent",
+    "oh-my-opencode",
+    "sisyphus",
+    "prometheus",
+    "atlas",
+    "vllm",
+    "llama.cpp"
+  ],
+  "devDependencies": {
+    "@oh-my-pi/pi-coding-agent": "^19.4.1",
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2"
+  }
+}

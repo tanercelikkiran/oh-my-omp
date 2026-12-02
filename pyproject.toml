@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "omp-omo"
+version = "0.1.0"
+description = "Classic Oh My OpenAgent (Sisyphus, Prometheus, Atlas, Hephaestus + specialist roster & categories) orchestration harness for Oh My Pi (omp), optimized for vLLM and llama.cpp."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+dependencies = []
+keywords = ["oh-my-pi", "omp", "oh-my-openagent", "oh-my-opencode", "vllm", "llama.cpp"]
+
+[project.scripts]
+omp-omo = "omp_omo.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/tanercelikkiran/omp-omo"
+Repository = "https://github.com/tanercelikkiran/omp-omo"
+
+[tool.setuptools.packages.find]
+include = ["omp_omo*"]
+
+[tool.setuptools.package-data]
+omp_omo = ["bundle/*", "bundle/dist/*", "bundle/src/*", "bundle/agents/*"]

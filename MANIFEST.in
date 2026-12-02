@@ -1,0 +1,2 @@
+recursive-include omp_omo/bundle *
+include README.md
