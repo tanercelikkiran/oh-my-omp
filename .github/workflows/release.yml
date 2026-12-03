@@ -23,17 +23,17 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "22"
-          registry-url: "https://registry.npmjs.org"
 
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Install devDependencies, build, and typecheck
+      - name: Install devDependencies, build, test, and typecheck
         run: |
           bun install
           bun run build
+          bun test
           bunx tsc --noEmit
 
       - name: Build npm tarball and Python wheel/sdist
@@ -50,25 +50,3 @@ jobs:
         with:
           files: release-assets/*
           generate_release_notes: true
-
-      - name: Publish to npm (when NPM_TOKEN secret is configured)
-        env:
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          if [ -n "$NPM_TOKEN" ]; then
-            npm publish --access public
-          else
-            echo "NPM_TOKEN not set, skipping npm publish"
-          fi
-
-      - name: Publish to PyPI (when PYPI_API_TOKEN secret is configured)
-        env:
-          TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
-        run: |
-          if [ -n "$TWINE_PASSWORD" ]; then
-            python -m pip install --upgrade twine
-            python -m twine upload --username __token__ release-assets/*.whl release-assets/*.tar.gz
-          else
-            echo "PYPI_API_TOKEN not set, skipping PyPI publish"
-          fi

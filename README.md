@@ -1,6 +1,6 @@
-# omp-omo — Oh My Pi (`omp`) için Klasik Oh My OpenAgent (OmO) Disiplin Harness'ı
+# oh-my-omp — Oh My Pi (`omp`) için Klasik Oh My OpenAgent (OmO) Disiplin Harness'ı
 
-**`omp-omo`**, klasik OpenCode v1 eklenti döneminin rol ve iş akışı disiplinini (**Sisyphus, Prometheus, Atlas, Hephaestus** + **Metis, Momus, Oracle, Librarian, Explore, Sisyphus-Junior** + görev kategorileri), doğrudan **Oh My Pi (`@oh-my-pi/pi-coding-agent` / `omp`)** eklenti/uzantı mimarisi üzerine taşır.
+**`oh-my-omp`**, klasik OpenCode v1 eklenti döneminin rol ve iş akışı disiplinini (**Sisyphus, Prometheus, Atlas, Hephaestus** + **Metis, Momus, Oracle, Librarian, Explore, Sisyphus-Junior** + görev kategorileri), doğrudan **Oh My Pi (`@oh-my-pi/pi-coding-agent` / `omp`)** eklenti/uzantı mimarisi üzerine taşır.
 
 Harici npm bağımlılığı yoktur, **air-gapped** ortamlarda çalışır ve OpenAI uyumlu **`vLLM` / `llama.cpp`** sunucularından `omp` tarafından otomatik keşfedilen modelleri doğrudan TUI üzerinden rollere atamanızı sağlar.
 
@@ -45,42 +45,38 @@ Kullanıcı Komutu
 
 ---
 
-## Kurulum (npm, GitHub, pip ve Air-Gapped)
+## Kurulum (GitHub, Lokal Klasör, Tarball ve Script)
 
-### 1. Doğrudan `omp plugin` ile (npm / GitHub / Lokal Klasör / `.tgz`)
-`omp` paketi yayınladıktan sonra her makinede tek komutla kurabilirsiniz:
+### 1. Doğrudan `omp plugin` ile (GitHub / Lokal Klasör / `.tgz`)
+`omp` kurulu herhangi bir makinede doğrudan GitHub'dan veya lokal klasörden tek komutla kurabilirsiniz:
 ```bash
-# npm'e yayınlandıktan sonra:
-omp plugin install omp-omo
-
-# Veya doğrudan GitHub reponuzdan (npm publish gerekmez):
-omp plugin install github:tanercelikkiran/omp-omo
+# Doğrudan GitHub reposundan:
+omp plugin install github:tanercelikkiran/oh-my-omp
 
 # Veya lokal klasörden geliştirme bağlantısı:
-omp plugin link /path/to/omp-omo-project
+omp plugin link /path/to/oh-my-omp
 
 # Air-gapped ortam için önceden paketlenmiş tarball:
 npm pack
-omp plugin install ./omp-omo-0.1.0.tgz
+omp plugin install ./oh-my-omp-0.1.0.tgz
 ```
 
 ### 2. Python / `pip` ile (`pyproject.toml`)
 ```bash
-# Doğrudan GitHub'dan veya PyPI'ye yayınlandıktan sonra:
-pip install git+https://github.com/tanercelikkiran/omp-omo.git
+# Doğrudan GitHub'dan veya lokalden:
+pip install git+https://github.com/tanercelikkiran/oh-my-omp.git
 # veya lokalden: pip install .
-# veya PyPI sonrası: pip install omp-omo
 
 # Ardından omp eklentisi + 13 ajanı otomatik kur:
-omp-omo install
+oh-my-omp install
 # Pasif (standart omp) açılışla kurmak için:
-omp-omo install --startup-role off
+oh-my-omp install --startup-role off
 ```
 
-### 3. Script veya `npx` ile (`~/.omp/agent/` veya Proje `.omp/`)
+### 3. Script veya Node CLI ile (`~/.omp/agent/` veya Proje `.omp/`)
 ```powershell
-# Node/npx CLI ile:
-npx omp-omo install
+# Node CLI ile:
+node ./bin/oh-my-omp.mjs install
 # veya Windows PowerShell:
 .\scripts\install.ps1 -Scope Global
 .\scripts\install.ps1 -Scope Project -TargetDir "C:\Projects\my-repo"
@@ -102,7 +98,7 @@ Varsayılan açılış rolü `sisyphus` olduğu için ilk açılışta `OmO:Sisy
   - Sadece o oturum için kapatmak isterseniz `/omo off` veya `/native`.
 - **CLI'den (açmadan önce):**
   ```bash
-  omp plugin config set omp-omo startupRole off
+  omp plugin config set oh-my-omp startupRole off
   # Geçerli değerler: off | sisyphus | prometheus | hephaestus | atlas
   ```
 - **Ortam değişkeniyle (tek seferlik):**
@@ -112,41 +108,23 @@ Varsayılan açılış rolü `sisyphus` olduğu için ilk açılışta `OmO:Sisy
 
 ---
 
-## Yayınlama (Kendi `npm` ve `PyPI` Hesabınıza)
-
-```bash
-# 1. Derle (dist/index.js + omp_omo/bundle/)
-bun run build
-
-# 2. npm'e yayınla
-npm login
-npm publish
-
-# 3. PyPI'ye (pip) yayınla
-python -m pip install --upgrade build twine
-python -m build
-python -m twine upload dist/*.whl dist/*.tar.gz
-```
-
----
-
 ## Sürüm Güncelleme & Bakım (Release Workflow)
 
-Hem `npm` (`package.json`) hem `pip` (`pyproject.toml`, `omp_omo/__init__.py`) sürümlerini tek komutla eşitleyip yeniden derlemek için:
+Hem `package.json` hem Python (`pyproject.toml`, `oh_my_omp/__init__.py`) sürümlerini tek komutla eşitleyip yeniden derlemek için:
 ```bash
 bun run version:bump patch   # veya minor / major / 0.2.0
 git add -A
 git commit -m "chore: release v0.1.1"
 git tag v0.1.1
-git push origin main --follow-tags
+git push origin main v0.1.1
 ```
-`v*` etiketi pushlandığında `.github/workflows/release.yml` otomatik olarak `.tgz` ve `.whl` paketlerini derleyip **GitHub Release** oluşturur; GitHub repo ayarlarında `NPM_TOKEN` veya `PYPI_API_TOKEN` secret tanımlıysa npm / PyPI'ye de yayınlar.
+`v*` etiketi pushlandığında `.github/workflows/release.yml` otomatik olarak `.tgz` ve `.whl` paketlerini derleyip **GitHub Release** oluşturur.
 
 ---
 
 ## Model & Rol Seçimi (Ayrı Config Dosyası Olmadan!)
 
-`omp-omo` ayrı bir `omo.yml` / `omo.json` modeli beklemez:
+`oh-my-omp` ayrı bir `omo.yml` / `omo.json` modeli beklemez:
 1. OpenAI uyumlu `vLLM` veya `llama.cpp` endpoint'iniz `omp` tarafından otomatik keşfedildikten sonra `omp` içinde **`/omo-models`** (veya `/models-omo`, `/omo`) komutunu çalıştırın.
 2. Açılan menüde `ctx.modelRegistry.getAvailable("chat")` ile keşfedilen tüm modeller otomatik listelenir.
 3. Herhangi bir rolü veya kategoriyi seçip:
@@ -159,7 +137,7 @@ git push origin main --follow-tags
 
 ## `vLLM` / `llama.cpp` KV-Cache (`appendOnlyContext`) ve Hafıza Tavsiyesi
 
-- `omp-omo`, sistem prompt'unu her turda değiştiren saat/sayaç bilgileriyle bozmaz; bağlamı `before_agent_start` üzerinden `customType: "omo-harness-context"` mesajıyla enjekte eder.
+- `oh-my-omp`, sistem prompt'unu her turda değiştiren saat/sayaç bilgileriyle bozmaz; bağlamı `before_agent_start` üzerinden `customType: "omo-harness-context"` mesajıyla enjekte eder.
 - Yine de `~/.omp/agent/config.yml` dosyanızda `omp`'nin prefix cache korumasının açık olduğundan emin olun:
   ```yaml
   provider:

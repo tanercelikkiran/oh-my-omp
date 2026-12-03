@@ -24,11 +24,11 @@ if ($Scope -eq "Global") {
     } else {
         Join-Path $HOME ".omp\agent"
     }
-    $ExtDest = Join-Path $OmpAgentDir "extensions\omp-omo"
+    $ExtDest = Join-Path $OmpAgentDir "extensions\oh-my-omp"
     $AgentDest = Join-Path $OmpAgentDir "agents"
 } else {
     $ResolvedTarget = (Resolve-Path $TargetDir).Path
-    $ExtDest = Join-Path $ResolvedTarget ".omp\extensions\omp-omo"
+    $ExtDest = Join-Path $ResolvedTarget ".omp\extensions\oh-my-omp"
     $AgentDest = Join-Path $ResolvedTarget ".omp\agents"
 }
 

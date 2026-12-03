@@ -1,2 +1,2 @@
-recursive-include omp_omo/bundle *
+recursive-include oh_my_omp/bundle *
 include README.md

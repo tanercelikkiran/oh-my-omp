@@ -28,7 +28,7 @@ execFileSync(
   { cwd: repoRoot, stdio: "inherit" },
 );
 
-const bundleRoot = path.join(repoRoot, "omp_omo", "bundle");
+const bundleRoot = path.join(repoRoot, "oh_my_omp", "bundle");
 fs.rmSync(bundleRoot, { recursive: true, force: true });
 fs.mkdirSync(path.join(bundleRoot, "dist"), { recursive: true });
 fs.mkdirSync(path.join(bundleRoot, "src"), { recursive: true });

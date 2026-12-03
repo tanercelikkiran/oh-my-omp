@@ -1,12 +1,12 @@
 {
-  "name": "omp-omo",
+  "name": "oh-my-omp",
   "version": "0.1.0",
   "description": "Classic Oh My OpenAgent (Sisyphus, Prometheus, Atlas, Hephaestus + specialist roster & categories) orchestration harness for Oh My Pi (omp), optimized for vLLM and llama.cpp.",
   "type": "module",
   "license": "MIT",
   "main": "./dist/index.js",
   "bin": {
-    "omp-omo": "./bin/omp-omo.mjs"
+    "oh-my-omp": "./bin/oh-my-omp.mjs"
   },
   "files": [
     "dist",
@@ -18,11 +18,11 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/tanercelikkiran/omp-omo.git"
+    "url": "git+https://github.com/tanercelikkiran/oh-my-omp.git"
   },
-  "homepage": "https://github.com/tanercelikkiran/omp-omo#readme",
+  "homepage": "https://github.com/tanercelikkiran/oh-my-omp#readme",
   "bugs": {
-    "url": "https://github.com/tanercelikkiran/omp-omo/issues"
+    "url": "https://github.com/tanercelikkiran/oh-my-omp/issues"
   },
   "scripts": {
     "build": "bun ./scripts/build.mjs",
@@ -31,7 +31,7 @@
     "verify": "powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/verify.ps1"
   },
   "omp": {
-    "name": "omp-omo",
+    "name": "oh-my-omp",
     "version": "0.1.0",
     "description": "Classic Oh My OpenAgent multi-agent discipline workflow (Prometheus -> Momus -> Atlas/Sisyphus) for Oh My Pi with /omo-models auto-discovery routing.",
     "extensions": [

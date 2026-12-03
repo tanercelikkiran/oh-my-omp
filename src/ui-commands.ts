@@ -585,7 +585,7 @@ async function openMainMenu(
     | "sync_agents";
 
   const currentStartup = resolveStartupRole(ctx.cwd);
-  const picked = await selectFromMap<Action>(ctx, "Oh My OpenAgent (omp-omo) Kontrol Merkezi", [
+  const picked = await selectFromMap<Action>(ctx, "Oh My OpenAgent (oh-my-omp) Kontrol Merkezi", [
     {
       label: "🎛️ Rol & Model Eşleştirici (/omo-models)",
       description: "omp ModelRegistry'den keşfedilen modelleri Sisyphus/Prometheus/Atlas ve alt ajanlara ata",

@@ -235,7 +235,7 @@ function readStartupRoleFromPluginJson(filePath: string): ActiveOmoMode | undefi
     const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as {
       settings?: Record<string, Record<string, unknown>>;
     };
-    return normalizeStartupRole(parsed?.settings?.["omp-omo"]?.startupRole);
+    return normalizeStartupRole(parsed?.settings?.["oh-my-omp"]?.startupRole);
   } catch {
     return undefined;
   }
@@ -334,9 +334,9 @@ export function writeStartupRole(
       }
     }
     const settings = (json.settings as Record<string, Record<string, unknown>> | undefined) ?? {};
-    const omoSettings = settings["omp-omo"] ?? {};
+    const omoSettings = settings["oh-my-omp"] ?? {};
     omoSettings.startupRole = mode;
-    settings["omp-omo"] = omoSettings;
+    settings["oh-my-omp"] = omoSettings;
     json.settings = settings;
     fs.writeFileSync(overridePath, `${JSON.stringify(json, null, 2)}\n`, "utf8");
     return overridePath;
@@ -347,9 +347,9 @@ export function writeStartupRole(
     try {
       const json = JSON.parse(fs.readFileSync(lockPath, "utf8")) as Record<string, unknown>;
       const settings = (json.settings as Record<string, Record<string, unknown>> | undefined) ?? {};
-      const omoSettings = settings["omp-omo"] ?? {};
+      const omoSettings = settings["oh-my-omp"] ?? {};
       omoSettings.startupRole = mode;
-      settings["omp-omo"] = omoSettings;
+      settings["oh-my-omp"] = omoSettings;
       json.settings = settings;
       fs.writeFileSync(lockPath, `${JSON.stringify(json, null, 2)}\n`, "utf8");
       return lockPath;
@@ -541,7 +541,7 @@ function findSectionSpan(
   if (headerIdx === -1) return undefined;
 
   let endIdx = headerIdx + 1;
-  let childIndent = expectedIndent + 2;
+  let childIndent: number | undefined;
   while (endIdx < parentEnd) {
     const raw = lines[endIdx] ?? "";
     const trimmed = raw.trim();
@@ -551,13 +551,13 @@ function findSectionSpan(
     }
     const indent = getIndent(raw);
     if (indent <= expectedIndent) break;
-    if (childIndent === expectedIndent + 2) {
+    if (childIndent === undefined) {
       childIndent = indent;
     }
     endIdx += 1;
   }
 
-  return { headerIdx, endIdx, childIndent };
+  return { headerIdx, endIdx, childIndent: childIndent ?? expectedIndent + 2 };
 }
 
 function escapeRegExp(str: string): string {
@@ -646,9 +646,9 @@ export function writeRoleAssignment(
     }
 
     // If this target also has a bundled agent (e.g. hephaestus or omo-quick), keep agentModelOverrides synced
+    // using the concrete selector directly so omp rewriting modelRoles cannot leave dangling @omo_* refs.
     if (target.agentName) {
-      const roleRef = selector !== undefined ? `@${target.configKey}` : undefined;
-      lines = updateAgentOverrideLines(lines, target.agentName, roleRef);
+      lines = updateAgentOverrideLines(lines, target.agentName, selector);
     }
   } else {
     lines = updateAgentOverrideLines(lines, target.configKey, selector);
@@ -858,10 +858,18 @@ export function resolveSubagentSpawnOverride(
 
   const config = readOmpModelConfig(cwd);
   const explicitOverride = config.agentModelOverrides[agentName];
-  if (explicitOverride) {
+  const isResolvableSelector = (entry: string): boolean => {
+    if (!entry.startsWith("@")) return true;
+    const roleKey = entry.slice(1);
+    return Boolean(config.modelRoles[roleKey]);
+  };
+
+  const activeFallbacks = target.defaultFallbackChain.filter(isResolvableSelector);
+
+  if (explicitOverride && isResolvableSelector(explicitOverride)) {
     return {
-      patterns: [explicitOverride, ...target.defaultFallbackChain],
-      note: `omp-omo override (${agentName} -> ${explicitOverride})`,
+      patterns: [explicitOverride, ...activeFallbacks],
+      note: `oh-my-omp override (${agentName} -> ${explicitOverride})`,
     };
   }
 
@@ -869,23 +877,16 @@ export function resolveSubagentSpawnOverride(
     const roleVal = config.modelRoles[target.configKey];
     if (roleVal) {
       return {
-        patterns: [`@${target.configKey}`, ...target.defaultFallbackChain],
-        note: `omp-omo role (${agentName} -> @${target.configKey} [${roleVal}])`,
+        patterns: [`@${target.configKey}`, ...activeFallbacks],
+        note: `oh-my-omp role (${agentName} -> @${target.configKey} [${roleVal}])`,
       };
     }
   }
 
-  // Only emit fallback chains if the user has configured at least one target omp role slot
-  const activeFallbacks = target.defaultFallbackChain.filter((entry) => {
-    if (!entry.startsWith("@")) return true;
-    const roleKey = entry.slice(1);
-    return Boolean(config.modelRoles[roleKey]);
-  });
-
   if (activeFallbacks.length > 0) {
     return {
       patterns: activeFallbacks,
-      note: `omp-omo fallback chain (${agentName} -> ${activeFallbacks.join(" -> ")})`,
+      note: `oh-my-omp fallback chain (${agentName} -> ${activeFallbacks.join(" -> ")})`,
     };
   }
 

@@ -49,7 +49,7 @@ function main() {
   );
   fs.writeFileSync(pyprojectPath, pyprojectNext, "utf8");
 
-  const initPyPath = path.join(repoRoot, "omp_omo", "__init__.py");
+  const initPyPath = path.join(repoRoot, "oh_my_omp", "__init__.py");
   const initPyRaw = fs.readFileSync(initPyPath, "utf8");
   const initPyNext = initPyRaw.replace(
     /^(__version__\s*=\s*)"[^"]+"/m,
@@ -62,7 +62,7 @@ function main() {
     stdio: "inherit",
   });
 
-  console.log(`\n[OK] Bumped version -> ${nextVersion} across package.json, pyproject.toml, omp_omo/__init__.py, and dist/index.js`);
+  console.log(`\n[OK] Bumped version -> ${nextVersion} across package.json, pyproject.toml, oh_my_omp/__init__.py, and dist/index.js`);
   console.log("\nNext steps to publish release:");
   console.log("  git add -A");
   console.log(`  git commit -m "chore: release v${nextVersion}"`);

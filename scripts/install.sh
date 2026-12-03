@@ -26,10 +26,10 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 if [[ "$SCOPE" == "global" ]]; then
   OMP_AGENT_DIR="${PI_CODING_AGENT_DIR:-${OMP_CODING_AGENT_DIR:-$HOME/.omp/agent}}"
-  EXT_DEST="${OMP_AGENT_DIR}/extensions/omp-omo"
+  EXT_DEST="${OMP_AGENT_DIR}/extensions/oh-my-omp"
   AGENT_DEST="${OMP_AGENT_DIR}/agents"
 elif [[ "$SCOPE" == "project" ]]; then
-  EXT_DEST="${TARGET_DIR}/.omp/extensions/omp-omo"
+  EXT_DEST="${TARGET_DIR}/.omp/extensions/oh-my-omp"
   AGENT_DEST="${TARGET_DIR}/.omp/agents"
 else
   echo "Invalid --scope '$SCOPE'. Expected 'global' or 'project'." >&2

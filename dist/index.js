@@ -207,7 +207,7 @@ function readStartupRoleFromPluginJson(filePath) {
     return;
   try {
     const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
-    return normalizeStartupRole(parsed?.settings?.["omp-omo"]?.startupRole);
+    return normalizeStartupRole(parsed?.settings?.["oh-my-omp"]?.startupRole);
   } catch {
     return;
   }
@@ -294,9 +294,9 @@ function writeStartupRole(mode, scope, cwd) {
       }
     }
     const settings = json.settings ?? {};
-    const omoSettings = settings["omp-omo"] ?? {};
+    const omoSettings = settings["oh-my-omp"] ?? {};
     omoSettings.startupRole = mode;
-    settings["omp-omo"] = omoSettings;
+    settings["oh-my-omp"] = omoSettings;
     json.settings = settings;
     fs.writeFileSync(overridePath, `${JSON.stringify(json, null, 2)}
 `, "utf8");
@@ -307,9 +307,9 @@ function writeStartupRole(mode, scope, cwd) {
     try {
       const json = JSON.parse(fs.readFileSync(lockPath, "utf8"));
       const settings = json.settings ?? {};
-      const omoSettings = settings["omp-omo"] ?? {};
+      const omoSettings = settings["oh-my-omp"] ?? {};
       omoSettings.startupRole = mode;
-      settings["omp-omo"] = omoSettings;
+      settings["oh-my-omp"] = omoSettings;
       json.settings = settings;
       fs.writeFileSync(lockPath, `${JSON.stringify(json, null, 2)}
 `, "utf8");
@@ -473,7 +473,7 @@ function findSectionSpan(lines, headerRegex, parentStart, parentEnd, expectedInd
   if (headerIdx === -1)
     return;
   let endIdx = headerIdx + 1;
-  let childIndent = expectedIndent + 2;
+  let childIndent;
   while (endIdx < parentEnd) {
     const raw = lines[endIdx] ?? "";
     const trimmed = raw.trim();
@@ -484,12 +484,12 @@ function findSectionSpan(lines, headerRegex, parentStart, parentEnd, expectedInd
     const indent = getIndent(raw);
     if (indent <= expectedIndent)
       break;
-    if (childIndent === expectedIndent + 2) {
+    if (childIndent === undefined) {
       childIndent = indent;
     }
     endIdx += 1;
   }
-  return { headerIdx, endIdx, childIndent };
+  return { headerIdx, endIdx, childIndent: childIndent ?? expectedIndent + 2 };
 }
 function escapeRegExp(str) {
   return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -561,8 +561,7 @@ function writeRoleAssignment(target, selector, scope, cwd) {
       lines.push(`  ${formatYamlScalar(target.configKey)}: ${formatYamlScalar(selector)}`);
     }
     if (target.agentName) {
-      const roleRef = selector !== undefined ? `@${target.configKey}` : undefined;
-      lines = updateAgentOverrideLines(lines, target.agentName, roleRef);
+      lines = updateAgentOverrideLines(lines, target.agentName, selector);
     }
   } else {
     lines = updateAgentOverrideLines(lines, target.configKey, selector);
@@ -711,31 +710,32 @@ function resolveSubagentSpawnOverride(agentName, cwd) {
     return;
   const config = readOmpModelConfig(cwd);
   const explicitOverride = config.agentModelOverrides[agentName];
-  if (explicitOverride) {
+  const isResolvableSelector = (entry) => {
+    if (!entry.startsWith("@"))
+      return true;
+    const roleKey = entry.slice(1);
+    return Boolean(config.modelRoles[roleKey]);
+  };
+  const activeFallbacks = target.defaultFallbackChain.filter(isResolvableSelector);
+  if (explicitOverride && isResolvableSelector(explicitOverride)) {
     return {
-      patterns: [explicitOverride, ...target.defaultFallbackChain],
-      note: `omp-omo override (${agentName} -> ${explicitOverride})`
+      patterns: [explicitOverride, ...activeFallbacks],
+      note: `oh-my-omp override (${agentName} -> ${explicitOverride})`
     };
   }
   if (target.configKind === "modelRole") {
     const roleVal = config.modelRoles[target.configKey];
     if (roleVal) {
       return {
-        patterns: [`@${target.configKey}`, ...target.defaultFallbackChain],
-        note: `omp-omo role (${agentName} -> @${target.configKey} [${roleVal}])`
+        patterns: [`@${target.configKey}`, ...activeFallbacks],
+        note: `oh-my-omp role (${agentName} -> @${target.configKey} [${roleVal}])`
       };
     }
   }
-  const activeFallbacks = target.defaultFallbackChain.filter((entry) => {
-    if (!entry.startsWith("@"))
-      return true;
-    const roleKey = entry.slice(1);
-    return Boolean(config.modelRoles[roleKey]);
-  });
   if (activeFallbacks.length > 0) {
     return {
       patterns: activeFallbacks,
-      note: `omp-omo fallback chain (${agentName} -> ${activeFallbacks.join(" -> ")})`
+      note: `oh-my-omp fallback chain (${agentName} -> ${activeFallbacks.join(" -> ")})`
     };
   }
   return;
@@ -1666,7 +1666,7 @@ async function openStartupRoleSelector(pi, ctx, state) {
 }
 async function openMainMenu(pi, ctx, state) {
   const currentStartup = resolveStartupRole(ctx.cwd);
-  const picked = await selectFromMap(ctx, "Oh My OpenAgent (omp-omo) Kontrol Merkezi", [
+  const picked = await selectFromMap(ctx, "Oh My OpenAgent (oh-my-omp) Kontrol Merkezi", [
     {
       label: "\uD83C\uDF9B️ Rol & Model Eşleştirici (/omo-models)",
       description: "omp ModelRegistry'den keşfedilen modelleri Sisyphus/Prometheus/Atlas ve alt ajanlara ata",

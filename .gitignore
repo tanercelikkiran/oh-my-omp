@@ -2,7 +2,9 @@ node_modules/
 .DS_Store
 *.log
 .sisyphus/
-omp_omo/bundle/
+omp-e2e-sandbox/
+oh_my_omp/bundle/
+e2e/reports/
 build/
 *.egg-info/
 *.tgz

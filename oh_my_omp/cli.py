@@ -34,7 +34,7 @@ def _get_bundle_dir() -> Path:
     repo_root = pkg_dir.parent
     if (repo_root / "package.json").is_file():
         return repo_root
-    raise FileNotFoundError("Could not locate omp-omo bundle directory. Run `bun run build` first.")
+    raise FileNotFoundError("Could not locate oh-my-omp bundle directory. Run `bun run build` first.")
 
 
 def _find_omp_cli() -> str | None:
@@ -75,13 +75,13 @@ def _set_startup_role(role: str, project: bool, target: Path) -> Path:
             except Exception:
                 data = {}
         settings = data.setdefault("settings", {})
-        omo_settings = settings.setdefault("omp-omo", {})
+        omo_settings = settings.setdefault("oh-my-omp", {})
         omo_settings["startupRole"] = role
         override_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
         return override_path
 
     if _find_omp_cli():
-        rc = _run_omp(["plugin", "config", "set", "omp-omo", "startupRole", role])
+        rc = _run_omp(["plugin", "config", "set", "oh-my-omp", "startupRole", role])
         if rc == 0:
             return _get_plugins_dir() / "omp-plugins.lock.json"
 
@@ -89,7 +89,7 @@ def _set_startup_role(role: str, project: bool, target: Path) -> Path:
     if lock_path.is_file():
         data = json.loads(lock_path.read_text(encoding="utf-8"))
         settings = data.setdefault("settings", {})
-        omo_settings = settings.setdefault("omp-omo", {})
+        omo_settings = settings.setdefault("oh-my-omp", {})
         omo_settings["startupRole"] = role
         lock_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
         return lock_path
@@ -120,7 +120,7 @@ def _cmd_install(args: argparse.Namespace) -> int:
             return rc
     else:
         base_dest = (target / ".omp") if args.project else _get_agent_dir()
-        ext_dest = base_dest / "extensions" / "omp-omo"
+        ext_dest = base_dest / "extensions" / "oh-my-omp"
         agent_dest = base_dest / "agents"
         ext_dest.mkdir(parents=True, exist_ok=True)
         shutil.copy2(bundle_dir / "package.json", ext_dest / "package.json")
@@ -146,9 +146,9 @@ def _cmd_startup(args: argparse.Namespace) -> int:
 def _cmd_uninstall(args: argparse.Namespace) -> int:
     target = Path(args.target).resolve()
     if not args.project and _find_omp_cli():
-        _run_omp(["plugin", "uninstall", "omp-omo"])
+        _run_omp(["plugin", "uninstall", "oh-my-omp"])
     base_dest = (target / ".omp") if args.project else _get_agent_dir()
-    ext_dest = base_dest / "extensions" / "omp-omo"
+    ext_dest = base_dest / "extensions" / "oh-my-omp"
     if ext_dest.exists():
         shutil.rmtree(ext_dest)
         print(f"[OK] Removed {ext_dest}")
@@ -163,7 +163,7 @@ def _cmd_status(_args: argparse.Namespace) -> int:
     if lock_path.is_file():
         try:
             data = json.loads(lock_path.read_text(encoding="utf-8"))
-            configured = data.get("settings", {}).get("omp-omo", {}).get("startupRole")
+            configured = data.get("settings", {}).get("oh-my-omp", {}).get("startupRole")
             if configured:
                 startup_role = str(configured)
         except Exception:
@@ -177,12 +177,12 @@ def _cmd_status(_args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        prog="omp-omo",
-        description="Install and configure omp-omo (Oh My OpenAgent for Oh My Pi).",
+        prog="oh-my-omp",
+        description="Install and configure oh-my-omp (Oh My OpenAgent for Oh My Pi).",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_install = sub.add_parser("install", help="Install omp-omo extension and agents")
+    p_install = sub.add_parser("install", help="Install oh-my-omp extension and agents")
     p_install.add_argument("--project", "-p", action="store_true", help="Install into project .omp/")
     p_install.add_argument("--target", default=".", help="Project target directory")
     p_install.add_argument("--startup-role", choices=VALID_ROLES, help="Set initial omp startup role")
@@ -195,12 +195,12 @@ def main(argv: list[str] | None = None) -> int:
     p_startup.add_argument("--target", default=".", help="Project target directory")
     p_startup.set_defaults(func=_cmd_startup)
 
-    p_uninstall = sub.add_parser("uninstall", help="Uninstall omp-omo")
+    p_uninstall = sub.add_parser("uninstall", help="Uninstall oh-my-omp")
     p_uninstall.add_argument("--project", "-p", action="store_true")
     p_uninstall.add_argument("--target", default=".")
     p_uninstall.set_defaults(func=_cmd_uninstall)
 
-    p_status = sub.add_parser("status", help="Show omp-omo installation and startupRole status")
+    p_status = sub.add_parser("status", help="Show oh-my-omp installation and startupRole status")
     p_status.set_defaults(func=_cmd_status)
 
     parsed = parser.parse_args(argv)

@@ -58,14 +58,14 @@ function setStartupRole(role, scope, targetDir) {
       }
     }
     data.settings = data.settings ?? {};
-    data.settings["omp-omo"] = data.settings["omp-omo"] ?? {};
-    data.settings["omp-omo"].startupRole = role;
+    data.settings["oh-my-omp"] = data.settings["oh-my-omp"] ?? {};
+    data.settings["oh-my-omp"].startupRole = role;
     fs.writeFileSync(overridePath, `${JSON.stringify(data, null, 2)}\n`, "utf8");
     return overridePath;
   }
 
   if (hasOmpCli()) {
-    const res = runOmp(["plugin", "config", "set", "omp-omo", "startupRole", role]);
+    const res = runOmp(["plugin", "config", "set", "oh-my-omp", "startupRole", role]);
     if (res.status === 0) {
       return path.join(getPluginsDir(), "omp-plugins.lock.json");
     }
@@ -75,8 +75,8 @@ function setStartupRole(role, scope, targetDir) {
   if (fs.existsSync(lockPath)) {
     const data = JSON.parse(fs.readFileSync(lockPath, "utf8"));
     data.settings = data.settings ?? {};
-    data.settings["omp-omo"] = data.settings["omp-omo"] ?? {};
-    data.settings["omp-omo"].startupRole = role;
+    data.settings["oh-my-omp"] = data.settings["oh-my-omp"] ?? {};
+    data.settings["oh-my-omp"].startupRole = role;
     fs.writeFileSync(lockPath, `${JSON.stringify(data, null, 2)}\n`, "utf8");
     return lockPath;
   }
@@ -110,13 +110,13 @@ function parseFlags(argv) {
 }
 
 function printHelp() {
-  console.log(`omp-omo CLI (npm / npx)
+  console.log(`oh-my-omp CLI
 
 Usage:
-  omp-omo install [--project] [--target <dir>] [--startup-role <role>] [--copy-only]
-  omp-omo startup <off|sisyphus|prometheus|hephaestus|atlas> [--project] [--target <dir>]
-  omp-omo uninstall [--project] [--target <dir>]
-  omp-omo status
+  oh-my-omp install [--project] [--target <dir>] [--startup-role <role>] [--copy-only]
+  oh-my-omp startup <off|sisyphus|prometheus|hephaestus|atlas> [--project] [--target <dir>]
+  oh-my-omp uninstall [--project] [--target <dir>]
+  oh-my-omp status
 `);
 }
 
@@ -138,8 +138,8 @@ function main() {
       }
     } else {
       const extDest = flags.project
-        ? path.join(flags.target, ".omp", "extensions", "omp-omo")
-        : path.join(getAgentDir(), "extensions", "omp-omo");
+        ? path.join(flags.target, ".omp", "extensions", "oh-my-omp")
+        : path.join(getAgentDir(), "extensions", "oh-my-omp");
       const agentDest = flags.project
         ? path.join(flags.target, ".omp", "agents")
         : path.join(getAgentDir(), "agents");
@@ -163,7 +163,7 @@ function main() {
   if (cmd === "startup") {
     const role = positional[1]?.toLowerCase();
     if (!role) {
-      console.error("Usage: omp-omo startup <off|sisyphus|prometheus|hephaestus|atlas>");
+      console.error("Usage: oh-my-omp startup <off|sisyphus|prometheus|hephaestus|atlas>");
       process.exit(1);
     }
     const saved = setStartupRole(role, flags.project ? "project" : "global", flags.target);
@@ -173,11 +173,11 @@ function main() {
 
   if (cmd === "uninstall") {
     if (!flags.project && hasOmpCli()) {
-      runOmp(["plugin", "uninstall", "omp-omo"]);
+      runOmp(["plugin", "uninstall", "oh-my-omp"]);
     }
     const extDest = flags.project
-      ? path.join(flags.target, ".omp", "extensions", "omp-omo")
-      : path.join(getAgentDir(), "extensions", "omp-omo");
+      ? path.join(flags.target, ".omp", "extensions", "oh-my-omp")
+      : path.join(getAgentDir(), "extensions", "oh-my-omp");
     if (fs.existsSync(extDest)) {
       fs.rmSync(extDest, { recursive: true, force: true });
       console.log(`[OK] Removed ${extDest}`);
@@ -192,7 +192,7 @@ function main() {
     if (fs.existsSync(lockPath)) {
       try {
         const data = JSON.parse(fs.readFileSync(lockPath, "utf8"));
-        const configured = data?.settings?.["omp-omo"]?.startupRole;
+        const configured = data?.settings?.["oh-my-omp"]?.startupRole;
         if (configured) startupRole = configured;
       } catch {
         // Ignore parse error

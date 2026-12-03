@@ -218,14 +218,29 @@ if (tools.length !== 3 || hooks.length !== 8 || commands.length !== 12) {
     Fail "Missing bundled entrypoint: dist/index.js (run 'bun run build')"
 }
 
-# 3c. Verify Node and Python package CLIs
+# 3c. Verify Node and Python package CLIs and unit tests
+$BunTestCmd = Get-Command "bun" -ErrorAction SilentlyContinue
+if ($BunTestCmd -and (Test-Path (Join-Path $RepoRoot "tests"))) {
+    Push-Location $RepoRoot
+    try {
+        & bun test
+        if ($LASTEXITCODE -eq 0) {
+            Pass "bun test unit suite passed"
+        } else {
+            Fail "bun test exited with code $LASTEXITCODE"
+        }
+    } finally {
+        Pop-Location
+    }
+}
+
 $NodeCmd = Get-Command "node" -ErrorAction SilentlyContinue
 if ($NodeCmd) {
-    & node (Join-Path $RepoRoot "bin\omp-omo.mjs") status | Out-Null
+    & node (Join-Path $RepoRoot "bin\oh-my-omp.mjs") status | Out-Null
     if ($LASTEXITCODE -eq 0) {
-        Pass "bin/omp-omo.mjs CLI status check passed"
+        Pass "bin/oh-my-omp.mjs CLI status check passed"
     } else {
-        Fail "bin/omp-omo.mjs CLI status check failed"
+        Fail "bin/oh-my-omp.mjs CLI status check failed"
     }
 }
 
@@ -233,11 +248,11 @@ $PyCmd = Get-Command "python" -ErrorAction SilentlyContinue
 if ($PyCmd) {
     Push-Location $RepoRoot
     try {
-        & python -m omp_omo status | Out-Null
+        & python -m oh_my_omp status | Out-Null
         if ($LASTEXITCODE -eq 0) {
-            Pass "python -m omp_omo CLI status check passed"
+            Pass "python -m oh_my_omp CLI status check passed"
         } else {
-            Fail "python -m omp_omo CLI status check failed"
+            Fail "python -m oh_my_omp CLI status check failed"
         }
     } finally {
         Pop-Location
@@ -256,13 +271,13 @@ if ($ParseErrors.Count -eq 0) {
 }
 
 # 5. Smoke test install.ps1 -Scope Project into a temporary directory
-$TempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("omp-omo-verify-" + [System.Guid]::NewGuid().ToString("N"))
+$TempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("oh-my-omp-verify-" + [System.Guid]::NewGuid().ToString("N"))
 try {
     New-Item -ItemType Directory -Force -Path $TempDir | Out-Null
     & $InstallPs1 -Scope Project -TargetDir $TempDir -CopyOnly | Out-Null
 
-    $InstalledEntry = Join-Path $TempDir ".omp\extensions\omp-omo\dist\index.js"
-    $InstalledSrcEntry = Join-Path $TempDir ".omp\extensions\omp-omo\src\index.ts"
+    $InstalledEntry = Join-Path $TempDir ".omp\extensions\oh-my-omp\dist\index.js"
+    $InstalledSrcEntry = Join-Path $TempDir ".omp\extensions\oh-my-omp\src\index.ts"
     $InstalledAgents = Get-ChildItem (Join-Path $TempDir ".omp\agents") -Filter "*.md"
     if ((Test-Path $InstalledEntry) -and (Test-Path $InstalledSrcEntry) -and ($InstalledAgents.Count -eq 13)) {
         Pass "install.ps1 smoke test succeeded (installed dist + src + 13 agents to temp project)"

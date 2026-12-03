@@ -57,6 +57,7 @@ jobs:
 
       - name: Verify Node & Python CLIs and npm pack
         run: |
-          node ./bin/omp-omo.mjs status
-          python -m omp_omo status
+          bun test
+          node ./bin/oh-my-omp.mjs status
+          python -m oh_my_omp status
           npm pack --dry-run
