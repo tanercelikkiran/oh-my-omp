@@ -1285,6 +1285,8 @@ var PROMETHEUS_ALLOWED_TOOL_NAMES = new Set([
   "web_search",
   "fetch",
   "ask",
+  "wait",
+  "todo",
   "context_notes",
   "memory",
   "recall",
@@ -1334,11 +1336,13 @@ async function switchPrimaryRole(pi, ctx, state, targetRole, options) {
       }
       state.savedFullTools = undefined;
     }
-    pi.appendEntry("omo-state", {
-      activeRole: "off",
-      ultraworkActive: false,
-      updatedAt: new Date().toISOString()
-    });
+    if (!options?.skipPersist) {
+      pi.appendEntry("omo-state", {
+        activeRole: "off",
+        ultraworkActive: false,
+        updatedAt: new Date().toISOString()
+      });
+    }
     refreshStatusBar(ctx, state);
     if (!options?.silent) {
       ctx.ui.notify("OmO pasif moda alındı (standart omp aktif). Tekrar açmak için /plan, /ulw veya /sisyphus kullanın.", "info");
@@ -1378,11 +1382,13 @@ async function switchPrimaryRole(pi, ctx, state, targetRole, options) {
     pi.setThinkingLevel(resolved.thinkingLevel);
     switchedModelText = switchedModelText ? `${switchedModelText}:${resolved.thinkingLevel}` : resolved.thinkingLevel;
   }
-  pi.appendEntry("omo-state", {
-    activeRole: state.activeRole,
-    ultraworkActive: state.ultraworkActive,
-    updatedAt: new Date().toISOString()
-  });
+  if (!options?.skipPersist) {
+    pi.appendEntry("omo-state", {
+      activeRole: state.activeRole,
+      ultraworkActive: state.ultraworkActive,
+      updatedAt: new Date().toISOString()
+    });
+  }
   refreshStatusBar(ctx, state);
   if (!options?.silent) {
     const roleLabel = ROLE_METADATA[targetRole].displayName;
@@ -1976,14 +1982,100 @@ function resetTransientLoopState(state) {
   state.identicalToolCallStreak = 0;
   state.lastToolErrored = false;
 }
+function isSubagentSession(ctx) {
+  try {
+    const entries = ctx.sessionManager?.getEntries?.();
+    if (!Array.isArray(entries))
+      return false;
+    return entries.some((entry) => {
+      if (!entry || typeof entry !== "object")
+        return false;
+      const rec = entry;
+      return rec.type === "session_init" && (typeof rec.parentToolCallId === "string" || typeof rec.agent === "string");
+    });
+  } catch {
+    return false;
+  }
+}
+function readSavedSessionOmoState(ctx) {
+  try {
+    const entries = ctx.sessionManager?.getEntries?.();
+    if (!Array.isArray(entries))
+      return;
+    for (let i = entries.length - 1;i >= 0; i -= 1) {
+      const entry = entries[i];
+      if (!entry || typeof entry !== "object")
+        continue;
+      const rec = entry;
+      if (rec.type !== "custom" || rec.customType !== "omo-state")
+        continue;
+      const data = rec.data;
+      if (!data || typeof data !== "object")
+        continue;
+      const payload = data;
+      if (typeof payload.activeRole === "string" && VALID_STARTUP_ROLES.includes(payload.activeRole)) {
+        return {
+          activeRole: payload.activeRole,
+          ultraworkActive: Boolean(payload.ultraworkActive)
+        };
+      }
+    }
+    return;
+  } catch {
+    return;
+  }
+}
+function isLoopExemptToolCall(toolName, input, targetPath) {
+  if (toolName === "wait" || toolName === "await" || toolName === "omo_status") {
+    return true;
+  }
+  if (toolName === "omo_boulder" && input.action === "status") {
+    return true;
+  }
+  if (toolName === "omo_notepad" && input.action === "read") {
+    return true;
+  }
+  if (toolName === "read" && /^(proc|agent|history):\/\//i.test(targetPath)) {
+    return true;
+  }
+  return false;
+}
 function registerOmoHooks(pi, state) {
   pi.on("session_start", async (_event, ctx) => {
     resetTransientLoopState(state);
+    if (isSubagentSession(ctx)) {
+      state.activeRole = "off";
+      state.ultraworkActive = false;
+      return;
+    }
+    const saved = readSavedSessionOmoState(ctx);
+    if (saved) {
+      await switchPrimaryRole(pi, ctx, state, saved.activeRole, {
+        enableUltrawork: saved.ultraworkActive,
+        silent: true,
+        skipPersist: true
+      });
+      return;
+    }
     const startupRole = resolveStartupRole(ctx.cwd);
     await switchPrimaryRole(pi, ctx, state, startupRole, { silent: true });
   });
   pi.on("session_switch", async (_event, ctx) => {
     resetTransientLoopState(state);
+    if (isSubagentSession(ctx)) {
+      state.activeRole = "off";
+      state.ultraworkActive = false;
+      return;
+    }
+    const saved = readSavedSessionOmoState(ctx);
+    if (saved) {
+      await switchPrimaryRole(pi, ctx, state, saved.activeRole, {
+        enableUltrawork: saved.ultraworkActive,
+        silent: true,
+        skipPersist: true
+      });
+      return;
+    }
     refreshStatusBar(ctx, state);
   });
   pi.on("input", async (event, ctx) => {
@@ -2071,21 +2163,23 @@ function registerOmoHooks(pi, state) {
 - `)}`;
       }
     }
-    const signature = `${event.toolName}:${JSON.stringify(input)}`;
-    if (signature === state.lastToolCallSignature) {
-      state.identicalToolCallStreak += 1;
-    } else {
-      state.lastToolCallSignature = signature;
-      state.identicalToolCallStreak = 1;
-    }
-    if (state.identicalToolCallStreak >= 4) {
-      return {
-        block: true,
-        reason: `Loop detected: identical '${event.toolName}' call repeated ${state.identicalToolCallStreak} times consecutively. Stop repeating the same call; inspect the root cause or consult 'oracle'.`
-      };
-    }
-    if (state.identicalToolCallStreak === 3 && state.lastToolErrored) {
-      additionalContext = "[OmO Babysitter] Warning: You have invoked this exact failing tool call 3 times in a row. Change parameters or diagnose the root cause before trying again.";
+    if (!isLoopExemptToolCall(toolName, input, targetPath)) {
+      const signature = `${event.toolName}:${JSON.stringify(input)}`;
+      if (signature === state.lastToolCallSignature) {
+        state.identicalToolCallStreak += 1;
+      } else {
+        state.lastToolCallSignature = signature;
+        state.identicalToolCallStreak = 1;
+      }
+      if (state.identicalToolCallStreak >= 4) {
+        return {
+          block: true,
+          reason: `Loop detected: identical '${event.toolName}' call repeated ${state.identicalToolCallStreak} times consecutively. Stop repeating the same call; inspect the root cause or consult 'oracle'.`
+        };
+      }
+      if (state.identicalToolCallStreak === 3 && state.lastToolErrored) {
+        additionalContext = "[OmO Babysitter] Warning: You have invoked this exact failing tool call 3 times in a row. Change parameters or diagnose the root cause before trying again.";
+      }
     }
     if (toolName === "task") {
       const wisdomPrefix = buildSubagentWisdomPrefix(ctx.cwd);

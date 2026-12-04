@@ -34,7 +34,7 @@ import type {
 } from "./omp-types.ts";
 import { ROLE_METADATA } from "./roles.ts";
 
-const PROMETHEUS_ALLOWED_TOOL_NAMES = new Set([
+export const PROMETHEUS_ALLOWED_TOOL_NAMES = new Set([
   "read",
   "grep",
   "find",
@@ -45,6 +45,8 @@ const PROMETHEUS_ALLOWED_TOOL_NAMES = new Set([
   "web_search",
   "fetch",
   "ask",
+  "wait",
+  "todo",
   "context_notes",
   "memory",
   "recall",
@@ -90,7 +92,7 @@ export async function switchPrimaryRole(
   ctx: ExtensionContext,
   state: OmoRuntimeState,
   targetRole: ActiveOmoMode,
-  options?: { enableUltrawork?: boolean; silent?: boolean },
+  options?: { enableUltrawork?: boolean; silent?: boolean; skipPersist?: boolean },
 ): Promise<void> {
   const prevRole = state.activeRole;
   state.activeRole = targetRole;
@@ -105,11 +107,13 @@ export async function switchPrimaryRole(
       }
       state.savedFullTools = undefined;
     }
-    pi.appendEntry("omo-state", {
-      activeRole: "off",
-      ultraworkActive: false,
-      updatedAt: new Date().toISOString(),
-    });
+    if (!options?.skipPersist) {
+      pi.appendEntry("omo-state", {
+        activeRole: "off",
+        ultraworkActive: false,
+        updatedAt: new Date().toISOString(),
+      });
+    }
     refreshStatusBar(ctx, state);
     if (!options?.silent) {
       ctx.ui.notify(
@@ -159,11 +163,13 @@ export async function switchPrimaryRole(
       : resolved.thinkingLevel;
   }
 
-  pi.appendEntry("omo-state", {
-    activeRole: state.activeRole,
-    ultraworkActive: state.ultraworkActive,
-    updatedAt: new Date().toISOString(),
-  });
+  if (!options?.skipPersist) {
+    pi.appendEntry("omo-state", {
+      activeRole: state.activeRole,
+      ultraworkActive: state.ultraworkActive,
+      updatedAt: new Date().toISOString(),
+    });
+  }
 
   refreshStatusBar(ctx, state);
 

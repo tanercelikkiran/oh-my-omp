@@ -5,9 +5,18 @@ import {
   saveBoulderState,
   validatePlanMarkdown,
 } from "./boulder.ts";
-import { resolveStartupRole, resolveSubagentSpawnOverride } from "./config-bridge.ts";
+import {
+  resolveStartupRole,
+  resolveSubagentSpawnOverride,
+  VALID_STARTUP_ROLES,
+} from "./config-bridge.ts";
 import { readNotepadsSummary } from "./notepads.ts";
-import type { ExtensionAPI, OmoRuntimeState } from "./omp-types.ts";
+import type {
+  ActiveOmoMode,
+  ExtensionAPI,
+  ExtensionContext,
+  OmoRuntimeState,
+} from "./omp-types.ts";
 import { buildTurnContextMessage } from "./roles.ts";
 import { refreshStatusBar, switchPrimaryRole } from "./ui-commands.ts";
 
@@ -117,15 +126,115 @@ function resetTransientLoopState(state: OmoRuntimeState): void {
   state.lastToolErrored = false;
 }
 
+/** Detect whether the current session was spawned as an `omp` subagent rather than a top-level user session. */
+export function isSubagentSession(
+  ctx: Pick<ExtensionContext, "sessionManager"> | { sessionManager?: { getEntries?: () => unknown[] } },
+): boolean {
+  try {
+    const entries = ctx.sessionManager?.getEntries?.();
+    if (!Array.isArray(entries)) return false;
+    return entries.some((entry) => {
+      if (!entry || typeof entry !== "object") return false;
+      const rec = entry as Record<string, unknown>;
+      return (
+        rec.type === "session_init" &&
+        (typeof rec.parentToolCallId === "string" || typeof rec.agent === "string")
+      );
+    });
+  } catch {
+    return false;
+  }
+}
+
+/** Read the most recent persisted OmO role and ultrawork state from top-level session entries. */
+export function readSavedSessionOmoState(
+  ctx: Pick<ExtensionContext, "sessionManager"> | { sessionManager?: { getEntries?: () => unknown[] } },
+): { activeRole: ActiveOmoMode; ultraworkActive: boolean } | undefined {
+  try {
+    const entries = ctx.sessionManager?.getEntries?.();
+    if (!Array.isArray(entries)) return undefined;
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      const entry = entries[i];
+      if (!entry || typeof entry !== "object") continue;
+      const rec = entry as Record<string, unknown>;
+      if (rec.type !== "custom" || rec.customType !== "omo-state") continue;
+      const data = rec.data;
+      if (!data || typeof data !== "object") continue;
+      const payload = data as Record<string, unknown>;
+      if (
+        typeof payload.activeRole === "string" &&
+        (VALID_STARTUP_ROLES as readonly string[]).includes(payload.activeRole)
+      ) {
+        return {
+          activeRole: payload.activeRole as ActiveOmoMode,
+          ultraworkActive: Boolean(payload.ultraworkActive),
+        };
+      }
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Return true for read-only polling/wait calls that must be excluded from Loop Babysitter duplicate blocking. */
+export function isLoopExemptToolCall(
+  toolName: string,
+  input: Record<string, unknown>,
+  targetPath: string,
+): boolean {
+  if (toolName === "wait" || toolName === "await" || toolName === "omo_status") {
+    return true;
+  }
+  if (toolName === "omo_boulder" && input.action === "status") {
+    return true;
+  }
+  if (toolName === "omo_notepad" && input.action === "read") {
+    return true;
+  }
+  if (toolName === "read" && /^(proc|agent|history):\/\//i.test(targetPath)) {
+    return true;
+  }
+  return false;
+}
+
 export function registerOmoHooks(pi: ExtensionAPI, state: OmoRuntimeState): void {
   pi.on("session_start", async (_event, ctx) => {
     resetTransientLoopState(state);
+    if (isSubagentSession(ctx)) {
+      state.activeRole = "off";
+      state.ultraworkActive = false;
+      return;
+    }
+    const saved = readSavedSessionOmoState(ctx);
+    if (saved) {
+      await switchPrimaryRole(pi, ctx, state, saved.activeRole, {
+        enableUltrawork: saved.ultraworkActive,
+        silent: true,
+        skipPersist: true,
+      });
+      return;
+    }
     const startupRole = resolveStartupRole(ctx.cwd);
     await switchPrimaryRole(pi, ctx, state, startupRole, { silent: true });
   });
 
   pi.on("session_switch", async (_event, ctx) => {
     resetTransientLoopState(state);
+    if (isSubagentSession(ctx)) {
+      state.activeRole = "off";
+      state.ultraworkActive = false;
+      return;
+    }
+    const saved = readSavedSessionOmoState(ctx);
+    if (saved) {
+      await switchPrimaryRole(pi, ctx, state, saved.activeRole, {
+        enableUltrawork: saved.ultraworkActive,
+        silent: true,
+        skipPersist: true,
+      });
+      return;
+    }
     refreshStatusBar(ctx, state);
   });
 
@@ -233,24 +342,26 @@ export function registerOmoHooks(pi: ExtensionAPI, state: OmoRuntimeState): void
       }
     }
 
-    // 4. Loop babysitter against repeated identical calls
-    const signature = `${event.toolName}:${JSON.stringify(input)}`;
-    if (signature === state.lastToolCallSignature) {
-      state.identicalToolCallStreak += 1;
-    } else {
-      state.lastToolCallSignature = signature;
-      state.identicalToolCallStreak = 1;
-    }
+    // 4. Loop babysitter against repeated identical calls (exempt wait/polling tools)
+    if (!isLoopExemptToolCall(toolName, input, targetPath)) {
+      const signature = `${event.toolName}:${JSON.stringify(input)}`;
+      if (signature === state.lastToolCallSignature) {
+        state.identicalToolCallStreak += 1;
+      } else {
+        state.lastToolCallSignature = signature;
+        state.identicalToolCallStreak = 1;
+      }
 
-    if (state.identicalToolCallStreak >= 4) {
-      return {
-        block: true,
-        reason: `Loop detected: identical '${event.toolName}' call repeated ${state.identicalToolCallStreak} times consecutively. Stop repeating the same call; inspect the root cause or consult 'oracle'.`,
-      };
-    }
-    if (state.identicalToolCallStreak === 3 && state.lastToolErrored) {
-      additionalContext =
-        "[OmO Babysitter] Warning: You have invoked this exact failing tool call 3 times in a row. Change parameters or diagnose the root cause before trying again.";
+      if (state.identicalToolCallStreak >= 4) {
+        return {
+          block: true,
+          reason: `Loop detected: identical '${event.toolName}' call repeated ${state.identicalToolCallStreak} times consecutively. Stop repeating the same call; inspect the root cause or consult 'oracle'.`,
+        };
+      }
+      if (state.identicalToolCallStreak === 3 && state.lastToolErrored) {
+        additionalContext =
+          "[OmO Babysitter] Warning: You have invoked this exact failing tool call 3 times in a row. Change parameters or diagnose the root cause before trying again.";
+      }
     }
 
     // 5. Subagent boulder wisdom injection on 'task' calls

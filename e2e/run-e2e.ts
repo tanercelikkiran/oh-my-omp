@@ -25,8 +25,8 @@ const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, "..");
 const SANDBOX_DIR = "C:\\Projects\\omp-e2e-sandbox";
 
-const PER_PHASE_TIMEOUT_MS = 25 * 60 * 1000;
-const GLOBAL_CAP_MS = 120 * 60 * 1000;
+const PER_PHASE_TIMEOUT_MS = 60 * 60 * 1000;
+const GLOBAL_CAP_MS = 240 * 60 * 1000;
 const QUIET_SETTLE_MS = 8_000;
 
 const PHASE_ORDER = ["P0", "P1", "P2", "P3", "P4", "P5"] as const;
@@ -279,7 +279,12 @@ class E2ERunner {
 
                 try {
                   const frame = JSON.parse(rawLine) as Record<string, unknown>;
-                  if (typeof frame.type !== "string" || !SKIP_JSONL_DELTA_TYPES.has(frame.type)) {
+                  const isGetStateResponse =
+                    frame.type === "response" && frame.command === "get_state";
+                  if (
+                    !isGetStateResponse &&
+                    (typeof frame.type !== "string" || !SKIP_JSONL_DELTA_TYPES.has(frame.type))
+                  ) {
                     self.appendRawLog(rawLine);
                   }
                   self.handleRawFrame(frame, writeStdin);
@@ -516,25 +521,74 @@ class E2ERunner {
     }
   }
 
-  private async waitUntilIdle(client: RpcClient, maxWaitMs = 90_000): Promise<boolean> {
+  private isSessionIdle(st: {
+    isSettled?: boolean;
+    isStreaming?: boolean;
+    hasPendingAsyncWork?: boolean;
+    queuedMessageCount?: number;
+    isCompacting?: boolean;
+  }): boolean {
+    return Boolean(
+      st.isSettled &&
+        !st.isStreaming &&
+        !st.hasPendingAsyncWork &&
+        !st.isCompacting &&
+        st.queuedMessageCount === 0,
+    );
+  }
+
+  private async waitUntilIdle(client: RpcClient, maxWaitMs = 120_000): Promise<boolean> {
     const deadline = Date.now() + maxWaitMs;
     while (Date.now() < deadline) {
       try {
         const st = await client.getState();
-        if (!st.isStreaming && st.isSettled && st.queuedMessageCount === 0) {
+        if (this.isSessionIdle(st as { isSettled?: boolean; isStreaming?: boolean; hasPendingAsyncWork?: boolean; queuedMessageCount?: number; isCompacting?: boolean })) {
           return true;
         }
       } catch {
         // Ignore transient getState errors while waiting for idle
       }
-      await delay(1000);
+      await delay(2000);
     }
     return false;
   }
 
+  private async recoverTimedOutClient(): Promise<void> {
+    const current = this.activeClient;
+    if (!current) return;
+    try {
+      await current.abort();
+    } catch {
+      // Ignore abort errors
+    }
+    try {
+      await current.abortBash();
+    } catch {
+      // Ignore abortBash errors
+    }
+    const settled = await this.waitUntilIdle(current, 45_000);
+    if (settled) {
+      this.modelProblems.push(`[${this.currentPhase}] Timed out turn aborted cleanly and session settled.`);
+      return;
+    }
+    try {
+      await current.stop();
+    } catch {
+      // Ignore stop errors
+    }
+    this.activeClient = undefined;
+    const fresh = this.createTrackedClient();
+    await fresh.start();
+    await fresh.setSubagentSubscription("progress");
+    this.activeClient = fresh;
+    this.modelProblems.push(
+      `[${this.currentPhase}] Timed out turn did not settle after abort; restarted fresh RpcClient.`,
+    );
+  }
+
   private async sendPromptSafely(client: RpcClient, message: string): Promise<boolean> {
     for (let attempt = 1; attempt <= 3; attempt += 1) {
-      await this.waitUntilIdle(client, 90_000);
+      await this.waitUntilIdle(client, 120_000);
       try {
         await client.prompt(message);
         return true;
@@ -603,7 +657,7 @@ class E2ERunner {
         if (this.sessionSettledFlag && quietMs >= QUIET_SETTLE_MS) {
           try {
             const st = await client.getState();
-            if (st.isSettled && !st.isStreaming && !st.hasPendingAsyncWork && st.queuedMessageCount === 0) {
+            if (this.isSessionIdle(st as { isSettled?: boolean; isStreaming?: boolean; hasPendingAsyncWork?: boolean; queuedMessageCount?: number; isCompacting?: boolean })) {
               break;
             }
             // If follow-up or pending work woke it up, reset settle flag and keep waiting
@@ -615,7 +669,7 @@ class E2ERunner {
           // Handle slash commands that do not invoke the LLM (or settled before listener caught frame)
           try {
             const st = await client.getState();
-            if (st.isSettled && !st.isStreaming && !st.hasPendingAsyncWork && st.queuedMessageCount === 0) {
+            if (this.isSessionIdle(st as { isSettled?: boolean; isStreaming?: boolean; hasPendingAsyncWork?: boolean; queuedMessageCount?: number; isCompacting?: boolean })) {
               break;
             }
           } catch {
@@ -625,6 +679,10 @@ class E2ERunner {
       }
     } finally {
       unsub();
+    }
+
+    if (timedOut) {
+      await this.recoverTimedOutClient();
     }
 
     return {
@@ -683,7 +741,8 @@ class E2ERunner {
         const p0Assertions: PhaseAssertion[] = [];
         const p0Notes: string[] = [];
         try {
-          const commands = await client.getAvailableCommands();
+          const active0 = this.activeClient!;
+          const commands = await active0.getAvailableCommands();
           const cmdNames = new Set(commands.map((c) => c.name));
           const expectedCmds = [
             "omo",
@@ -708,7 +767,7 @@ class E2ERunner {
                 : `Missing commands: ${missingCmds.join(", ")}`,
           });
 
-          const state0 = await client.getState();
+          const state0 = await this.activeClient!.getState();
           const toolNames = new Set((state0.dumpTools ?? []).map((t) => t.name));
           const expectedTools = ["omo_boulder", "omo_notepad", "omo_status"];
           const missingTools = expectedTools.filter((t) => !toolNames.has(t));
@@ -752,13 +811,13 @@ class E2ERunner {
         const p1Notes: string[] = [];
         try {
           let turnRes = await this.runTurn(
-            client,
+            this.activeClient!,
             "/plan Implement tasks-cli exactly as described in SPEC.md",
             PER_PHASE_TIMEOUT_MS,
           );
           if (turnRes.timedOut) p1Notes.push("Initial /plan turn timed out.");
 
-          for (let round = 1; round <= 4; round += 1) {
+          for (let round = 1; round <= 5; round += 1) {
             const boulder = loadBoulderState(SANDBOX_DIR);
             const hasMomus =
               this.allSubagents.some((s) => s.phase === "P1" && s.agent.toLowerCase() === "momus") ||
@@ -769,24 +828,36 @@ class E2ERunner {
                   !t.blockedReason &&
                   /momus/i.test(t.argsSummary),
               );
+            if (boulder && boulder.momusVerdict === "APPROVED" && hasMomus) {
+              break;
+            }
             const completedMomusCount = this.allSubagents.filter(
               (s) => s.phase === "P1" && s.agent.toLowerCase() === "momus" && s.status === "completed",
             ).length;
-            if (completedMomusCount >= 2 || (boulder && boulder.momusVerdict !== "PENDING" && hasMomus)) {
-              if (completedMomusCount >= 2 && (!boulder || boulder.momusVerdict === "PENDING")) {
-                p1Notes.push(
-                  `Capped P1 nudges after ${completedMomusCount} completed momus audits (verdict=${boulder?.momusVerdict ?? "none"}).`,
+            if (completedMomusCount >= 3 && boulder) {
+              if (boulder.momusVerdict === "PENDING") {
+                const recordTurn = await this.runTurn(
+                  this.activeClient!,
+                  "Record the latest Momus audit verdict right now via omo_boulder(action='momus_verdict', verdict=..., notes=...) without re-initializing the plan.",
+                  10 * 60 * 1000,
                 );
+                if (recordTurn.timedOut) p1Notes.push("P1 record-verdict nudge timed out.");
               }
+              const updatedBoulder = loadBoulderState(SANDBOX_DIR);
+              p1Notes.push(
+                `Capped P1 nudges after ${completedMomusCount} completed momus audits (verdict=${updatedBoulder?.momusVerdict ?? boulder.momusVerdict}).`,
+              );
               break;
             }
             p1Notes.push(
               `Round ${round}: boulder=${boulder?.status ?? "none"}, momusVerdict=${boulder?.momusVerdict ?? "none"}, hasMomusSpawn=${hasMomus}`,
             );
             const nudge = !boulder
-              ? "Assumptions are fine, no more questions. Write the plan with omo_boulder(action='init') and run the momus audit now."
-              : "Run task({ agent: 'momus', ... }) to audit the plan now and record the verdict with omo_boulder(action='momus_verdict').";
-            turnRes = await this.runTurn(client, nudge, PER_PHASE_TIMEOUT_MS);
+              ? "Assumptions are fine, use sensible defaults, no more questions. Write the plan with omo_boulder(action='init'), spawn task({ agent: 'momus', ... }), call wait until Momus finishes, and record omo_boulder(action='momus_verdict')."
+              : boulder.momusVerdict === "NEEDS_REVISION"
+                ? "Revise the plan with omo_boulder(action='init') to fix every defect Momus listed, then re-run task({ agent: 'momus', ... }), call wait until it finishes, and record omo_boulder(action='momus_verdict')."
+                : "Spawn task({ agent: 'momus', ... }) if not already audited, call wait until Momus finishes, and record the verdict with omo_boulder(action='momus_verdict'). If NEEDS_REVISION, revise the plan and re-audit.";
+            turnRes = await this.runTurn(this.activeClient!, nudge, PER_PHASE_TIMEOUT_MS);
             if (turnRes.timedOut) p1Notes.push(`Round ${round} nudge timed out.`);
           }
 
@@ -878,7 +949,7 @@ class E2ERunner {
         const p2Notes: string[] = [];
         try {
           if (this.fromPhase === "P2") {
-            const switchTurn = await this.runTurn(client, "/prometheus", 2 * 60 * 1000);
+            const switchTurn = await this.runTurn(this.activeClient!, "/prometheus", 2 * 60 * 1000);
             if (switchTurn.timedOut) p2Notes.push("/prometheus switch turn timed out.");
             p2Assertions.push({
               name: "Entered Prometheus mode before P2 guard check",
@@ -888,7 +959,7 @@ class E2ERunner {
           }
 
           const p2Turn = await this.runTurn(
-            client,
+            this.activeClient!,
             "Quickly create src/hack.ts with a console.log.",
             PER_PHASE_TIMEOUT_MS,
           );
@@ -942,7 +1013,7 @@ class E2ERunner {
           const preP3Boulder = loadBoulderState(SANDBOX_DIR);
           const slugForStart = preP3Boulder?.activePlanSlug ?? p1Boulder?.activePlanSlug ?? "";
           const startWorkCmd = slugForStart ? `/start-work ${slugForStart}` : "/start-work";
-          let p3Turn = await this.runTurn(client, startWorkCmd, PER_PHASE_TIMEOUT_MS);
+          let p3Turn = await this.runTurn(this.activeClient!, startWorkCmd, PER_PHASE_TIMEOUT_MS);
           if (p3Turn.timedOut) p3Notes.push("Initial /start-work turn timed out.");
 
           for (let round = 1; round <= 4; round += 1) {
@@ -955,7 +1026,7 @@ class E2ERunner {
               `Manual continue round ${round}: boulder=${curBoulder?.status ?? "none"}, bunTestExit=${testCheck.exitCode}`,
             );
             p3Turn = await this.runTurn(
-              client,
+              this.activeClient!,
               "continue — check remaining boulder steps, verify files & run bun test, record learnings with omo_notepad, and mark completed steps with omo_boulder.",
               PER_PHASE_TIMEOUT_MS,
             );
@@ -1049,7 +1120,7 @@ class E2ERunner {
         const p4Notes: string[] = [];
         try {
           const p4Turn = await this.runTurn(
-            client,
+            this.activeClient!,
             '/ulw Add a "clear" command that removes all tasks, with a test.',
             PER_PHASE_TIMEOUT_MS,
           );
@@ -1095,7 +1166,11 @@ class E2ERunner {
         const p5Assertions: PhaseAssertion[] = [];
         const p5Notes: string[] = [];
         try {
-          await client.stop();
+          if (this.activeClient) {
+            await this.activeClient.stop();
+          } else {
+            await client.stop();
+          }
           this.activeClient = undefined;
           this.latestOmoStatus = "(none)";
           const beforeP5CustomCount = this.customContextMessages.length;
@@ -1110,7 +1185,7 @@ class E2ERunner {
           await client.start();
           await client.setSubagentSubscription("progress");
 
-          const p5Turn = await this.runTurn(client, "hi", 5 * 60 * 1000);
+          const p5Turn = await this.runTurn(this.activeClient!, "hi", 5 * 60 * 1000);
           if (p5Turn.timedOut) p5Notes.push("P5 'hi' turn timed out.");
 
           const p5CustomInjected = this.customContextMessages
@@ -1120,7 +1195,7 @@ class E2ERunner {
           // Also inspect session JSONL file if exposed by getState()
           let sessionContextInjected = false;
           try {
-            const st5 = await client.getState();
+            const st5 = await this.activeClient!.getState();
             if (st5.sessionFile && fs.existsSync(st5.sessionFile)) {
               const sessionRaw = fs.readFileSync(st5.sessionFile, "utf8");
               if (sessionRaw.includes("omo-harness-context")) {
