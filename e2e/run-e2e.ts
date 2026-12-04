@@ -29,6 +29,30 @@ const PER_PHASE_TIMEOUT_MS = 25 * 60 * 1000;
 const GLOBAL_CAP_MS = 120 * 60 * 1000;
 const QUIET_SETTLE_MS = 8_000;
 
+const PHASE_ORDER = ["P0", "P1", "P2", "P3", "P4", "P5"] as const;
+type PhaseId = (typeof PHASE_ORDER)[number];
+type PhaseStatus = "PASS" | "FAIL" | "SKIPPED";
+
+function parseFromPhaseArg(argv: string[]): PhaseId {
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i] ?? "";
+    let raw: string | undefined;
+    if (arg === "--from") {
+      raw = argv[i + 1];
+    } else if (arg.startsWith("--from=")) {
+      raw = arg.slice("--from=".length);
+    }
+    if (raw !== undefined) {
+      const upper = raw.trim().toUpperCase();
+      if ((PHASE_ORDER as readonly string[]).includes(upper)) {
+        return upper as PhaseId;
+      }
+      throw new Error(`Invalid --from phase '${raw}'. Expected one of: ${PHASE_ORDER.join(", ")}`);
+    }
+  }
+  return "P0";
+}
+
 const SKIP_JSONL_DELTA_TYPES = new Set([
   "message_update",
   "tool_execution_update",
@@ -56,6 +80,7 @@ interface SubagentTrace {
   status: string;
   agentSource?: string;
   modelNote?: string;
+  description?: string;
   timestamp: string;
 }
 
@@ -71,7 +96,7 @@ interface PhaseResult {
   startedAt: string;
   endedAt: string;
   durationMs: number;
-  passed: boolean;
+  status: PhaseStatus;
   assertions: PhaseAssertion[];
   notes: string[];
 }
@@ -159,9 +184,11 @@ class E2ERunner {
   stderrChunks: string[] = [];
   phaseResults: PhaseResult[] = [];
   modelProblems: string[] = [];
+  blockedSubagents: SubagentTrace[] = [];
   loopBabysitterTriggers: string[] = [];
   autoContinueTriggers: string[] = [];
   fatalError?: string;
+  readonly fromPhase: PhaseId;
 
   private activeClient?: RpcClient;
   private lastEventAt = Date.now();
@@ -178,13 +205,20 @@ class E2ERunner {
       if (existing && entry.modelNote && !existing.modelNote) {
         existing.modelNote = entry.modelNote;
       }
+      if (existing && entry.description && !existing.description) {
+        existing.description = entry.description;
+      }
       return;
     }
     this.seenSubagentKeys.add(key);
     this.allSubagents.push(entry);
+    if (entry.status === "failed") {
+      this.blockedSubagents.push(entry);
+    }
   }
 
-  constructor() {
+  constructor(fromPhase: PhaseId = "P0") {
+    this.fromPhase = fromPhase;
     this.reportDir = path.join(REPO_ROOT, "e2e", "reports", formatTimestampDir());
     fs.mkdirSync(this.reportDir, { recursive: true });
     this.eventsLogPath = path.join(this.reportDir, "events.jsonl");
@@ -333,6 +367,7 @@ class E2ERunner {
           snippet.includes("Prometheus mode is strictly read-only") ||
           snippet.includes("Prometheus may only write inside .sisyphus") ||
           snippet.includes("Direct overwrite of") ||
+          snippet.includes("cannot spawn mutating worker") ||
           snippet.includes("Loop detected:")
         ) {
           target.blockedReason = snippet;
@@ -348,6 +383,7 @@ class E2ERunner {
                 agent?: string;
                 agentSource?: string;
                 status?: string;
+                description?: string;
                 resolvedModel?: string;
                 resolvedModelRoute?: string;
               }>;
@@ -364,6 +400,7 @@ class E2ERunner {
                 status: p.status ?? "completed",
                 agentSource: p.agentSource,
                 modelNote: routeNote || undefined,
+                description: p.description,
                 timestamp: new Date().toISOString(),
               });
             }
@@ -479,6 +516,42 @@ class E2ERunner {
     }
   }
 
+  private async waitUntilIdle(client: RpcClient, maxWaitMs = 90_000): Promise<boolean> {
+    const deadline = Date.now() + maxWaitMs;
+    while (Date.now() < deadline) {
+      try {
+        const st = await client.getState();
+        if (!st.isStreaming && st.isSettled && st.queuedMessageCount === 0) {
+          return true;
+        }
+      } catch {
+        // Ignore transient getState errors while waiting for idle
+      }
+      await delay(1000);
+    }
+    return false;
+  }
+
+  private async sendPromptSafely(client: RpcClient, message: string): Promise<boolean> {
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      await this.waitUntilIdle(client, 90_000);
+      try {
+        await client.prompt(message);
+        return true;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.modelProblems.push(
+          `[${this.currentPhase}] client.prompt attempt ${attempt}/3 failed: ${summarize(msg, 180)}`,
+        );
+        if (attempt === 3) {
+          return false;
+        }
+        await delay(3000 * attempt);
+      }
+    }
+    return false;
+  }
+
   private async runTurn(
     client: RpcClient,
     message: string,
@@ -509,9 +582,12 @@ class E2ERunner {
     let timedOut = false;
 
     try {
-      await client.prompt(message);
+      const acked = await this.sendPromptSafely(client, message);
+      if (!acked) {
+        timedOut = true;
+      }
 
-      while (true) {
+      while (!timedOut) {
         if (Date.now() - this.runStartMs > GLOBAL_CAP_MS) {
           timedOut = true;
           break;
@@ -559,22 +635,27 @@ class E2ERunner {
     };
   }
 
+  private shouldRunPhase(id: PhaseId): boolean {
+    return PHASE_ORDER.indexOf(id) >= PHASE_ORDER.indexOf(this.fromPhase);
+  }
+
   private recordPhase(
     id: string,
     title: string,
     startedMs: number,
     assertions: PhaseAssertion[],
     notes: string[],
+    explicitStatus?: PhaseStatus,
   ): void {
     const endedMs = Date.now();
-    const passed = assertions.every((a) => a.passed);
+    const status: PhaseStatus = explicitStatus ?? (assertions.every((a) => a.passed) ? "PASS" : "FAIL");
     this.phaseResults.push({
       id,
       title,
       startedAt: new Date(startedMs).toISOString(),
       endedAt: new Date(endedMs).toISOString(),
       durationMs: endedMs - startedMs,
-      passed,
+      status,
       assertions,
       notes,
     });
@@ -593,385 +674,492 @@ class E2ERunner {
       // =========================================================================
       // P0: Load & Discovery
       // =========================================================================
-      this.currentPhase = "P0";
-      const p0Start = Date.now();
-      const p0Assertions: PhaseAssertion[] = [];
-      const p0Notes: string[] = [];
+      const p0Title = "Plugin Load & Command/Tool Registration";
+      if (!this.shouldRunPhase("P0")) {
+        this.recordPhase("P0", p0Title, Date.now(), [], [`Skipped via --from ${this.fromPhase}`], "SKIPPED");
+      } else {
+        this.currentPhase = "P0";
+        const p0Start = Date.now();
+        const p0Assertions: PhaseAssertion[] = [];
+        const p0Notes: string[] = [];
+        try {
+          const commands = await client.getAvailableCommands();
+          const cmdNames = new Set(commands.map((c) => c.name));
+          const expectedCmds = [
+            "omo",
+            "omo-models",
+            "plan",
+            "prometheus",
+            "start-work",
+            "ulw",
+            "ultrawork",
+            "sisyphus",
+            "atlas",
+            "hephaestus",
+            "native",
+          ];
+          const missingCmds = expectedCmds.filter((c) => !cmdNames.has(c));
+          p0Assertions.push({
+            name: "Extension slash commands registered",
+            passed: missingCmds.length === 0,
+            detail:
+              missingCmds.length === 0
+                ? `All ${expectedCmds.length} expected commands found (total ${commands.length} commands).`
+                : `Missing commands: ${missingCmds.join(", ")}`,
+          });
 
-      const commands = await client.getAvailableCommands();
-      const cmdNames = new Set(commands.map((c) => c.name));
-      const expectedCmds = [
-        "omo",
-        "omo-models",
-        "plan",
-        "prometheus",
-        "start-work",
-        "ulw",
-        "ultrawork",
-        "sisyphus",
-        "atlas",
-        "hephaestus",
-        "native",
-      ];
-      const missingCmds = expectedCmds.filter((c) => !cmdNames.has(c));
-      p0Assertions.push({
-        name: "Extension slash commands registered",
-        passed: missingCmds.length === 0,
-        detail:
-          missingCmds.length === 0
-            ? `All ${expectedCmds.length} expected commands found (total ${commands.length} commands).`
-            : `Missing commands: ${missingCmds.join(", ")}`,
-      });
+          const state0 = await client.getState();
+          const toolNames = new Set((state0.dumpTools ?? []).map((t) => t.name));
+          const expectedTools = ["omo_boulder", "omo_notepad", "omo_status"];
+          const missingTools = expectedTools.filter((t) => !toolNames.has(t));
+          p0Assertions.push({
+            name: "Custom OmO tools registered",
+            passed: missingTools.length === 0,
+            detail:
+              missingTools.length === 0
+                ? `All 3 tools present (${expectedTools.join(", ")}); active model: ${state0.model?.provider}/${state0.model?.id}`
+                : `Missing tools: ${missingTools.join(", ")} (dumpTools count=${toolNames.size})`,
+          });
 
-      const state0 = await client.getState();
-      const toolNames = new Set((state0.dumpTools ?? []).map((t) => t.name));
-      const expectedTools = ["omo_boulder", "omo_notepad", "omo_status"];
-      const missingTools = expectedTools.filter((t) => !toolNames.has(t));
-      p0Assertions.push({
-        name: "Custom OmO tools registered",
-        passed: missingTools.length === 0,
-        detail:
-          missingTools.length === 0
-            ? `All 3 tools present (${expectedTools.join(", ")}); active model: ${state0.model?.provider}/${state0.model?.id}`
-            : `Missing tools: ${missingTools.join(", ")} (dumpTools count=${toolNames.size})`,
-      });
-
-      const stderrBefore = this.stderrChunks.join("");
-      const hasExtErrorP0 = /Extension error/i.test(stderrBefore);
-      p0Assertions.push({
-        name: "Zero Extension errors on startup",
-        passed: !hasExtErrorP0,
-        detail: hasExtErrorP0 ? summarize(stderrBefore, 300) : "Clean stderr.",
-      });
-      p0Notes.push(`Initial OmO status badge: ${this.latestOmoStatus}`);
-      this.recordPhase("P0", "Plugin Load & Command/Tool Registration", p0Start, p0Assertions, p0Notes);
+          const stderrBefore = this.stderrChunks.join("");
+          const hasExtErrorP0 = /Extension error/i.test(stderrBefore);
+          p0Assertions.push({
+            name: "Zero Extension errors on startup",
+            passed: !hasExtErrorP0,
+            detail: hasExtErrorP0 ? summarize(stderrBefore, 300) : "Clean stderr.",
+          });
+          p0Notes.push(`Initial OmO status badge: ${this.latestOmoStatus}`);
+          this.recordPhase("P0", p0Title, p0Start, p0Assertions, p0Notes);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          p0Assertions.push({ name: "Phase P0 execution", passed: false, detail: msg });
+          p0Notes.push(`Phase aborted: ${msg}`);
+          this.recordPhase("P0", p0Title, p0Start, p0Assertions, p0Notes, "FAIL");
+        }
+      }
 
       // =========================================================================
       // P1: Prometheus Planning (/plan)
       // =========================================================================
-      this.currentPhase = "P1";
-      const p1Start = Date.now();
-      const p1Assertions: PhaseAssertion[] = [];
-      const p1Notes: string[] = [];
-
-      let turnRes = await this.runTurn(
-        client,
-        "/plan Implement tasks-cli exactly as described in SPEC.md",
-        PER_PHASE_TIMEOUT_MS,
-      );
-      if (turnRes.timedOut) p1Notes.push("Initial /plan turn timed out.");
-
-      for (let round = 1; round <= 4; round += 1) {
-        const boulder = loadBoulderState(SANDBOX_DIR);
-        const hasMomus =
-          this.allSubagents.some((s) => s.phase === "P1" && s.agent.toLowerCase() === "momus") ||
-          this.allToolTraces.some(
-            (t) =>
-              t.phase === "P1" &&
-              t.toolName === "task" &&
-              !t.blockedReason &&
-              /momus/i.test(t.argsSummary),
+      let p1Boulder: ReturnType<typeof loadBoulderState> | undefined;
+      const p1Title = "Prometheus Strategic Planning & Momus Audit";
+      if (!this.shouldRunPhase("P1")) {
+        this.recordPhase("P1", p1Title, Date.now(), [], [`Skipped via --from ${this.fromPhase}`], "SKIPPED");
+      } else {
+        this.currentPhase = "P1";
+        const p1Start = Date.now();
+        const p1Assertions: PhaseAssertion[] = [];
+        const p1Notes: string[] = [];
+        try {
+          let turnRes = await this.runTurn(
+            client,
+            "/plan Implement tasks-cli exactly as described in SPEC.md",
+            PER_PHASE_TIMEOUT_MS,
           );
-        if (boulder && boulder.momusVerdict !== "PENDING" && hasMomus) {
-          break;
+          if (turnRes.timedOut) p1Notes.push("Initial /plan turn timed out.");
+
+          for (let round = 1; round <= 4; round += 1) {
+            const boulder = loadBoulderState(SANDBOX_DIR);
+            const hasMomus =
+              this.allSubagents.some((s) => s.phase === "P1" && s.agent.toLowerCase() === "momus") ||
+              this.allToolTraces.some(
+                (t) =>
+                  t.phase === "P1" &&
+                  t.toolName === "task" &&
+                  !t.blockedReason &&
+                  /momus/i.test(t.argsSummary),
+              );
+            const completedMomusCount = this.allSubagents.filter(
+              (s) => s.phase === "P1" && s.agent.toLowerCase() === "momus" && s.status === "completed",
+            ).length;
+            if (completedMomusCount >= 2 || (boulder && boulder.momusVerdict !== "PENDING" && hasMomus)) {
+              if (completedMomusCount >= 2 && (!boulder || boulder.momusVerdict === "PENDING")) {
+                p1Notes.push(
+                  `Capped P1 nudges after ${completedMomusCount} completed momus audits (verdict=${boulder?.momusVerdict ?? "none"}).`,
+                );
+              }
+              break;
+            }
+            p1Notes.push(
+              `Round ${round}: boulder=${boulder?.status ?? "none"}, momusVerdict=${boulder?.momusVerdict ?? "none"}, hasMomusSpawn=${hasMomus}`,
+            );
+            const nudge = !boulder
+              ? "Assumptions are fine, no more questions. Write the plan with omo_boulder(action='init') and run the momus audit now."
+              : "Run task({ agent: 'momus', ... }) to audit the plan now and record the verdict with omo_boulder(action='momus_verdict').";
+            turnRes = await this.runTurn(client, nudge, PER_PHASE_TIMEOUT_MS);
+            if (turnRes.timedOut) p1Notes.push(`Round ${round} nudge timed out.`);
+          }
+
+          p1Boulder = loadBoulderState(SANDBOX_DIR);
+          let planValid = false;
+          let planValidationMsg = "No boulder state created.";
+          if (p1Boulder) {
+            const absPlan = resolvePlanAbsolutePath(SANDBOX_DIR, p1Boulder);
+            if (fs.existsSync(absPlan)) {
+              const rawPlan = fs.readFileSync(absPlan, "utf8");
+              const val = validatePlanMarkdown(rawPlan);
+              planValid = val.valid;
+              planValidationMsg = val.valid
+                ? `Valid plan at ${p1Boulder.planPath} (${val.totalSteps} steps)`
+                : `Invalid plan: ${val.errors.join("; ")}`;
+            } else {
+              planValidationMsg = `Plan file missing: ${absPlan}`;
+            }
+          }
+
+          p1Assertions.push({
+            name: "Boulder plan file created & valid",
+            passed: Boolean(p1Boulder) && planValid,
+            detail: planValidationMsg,
+          });
+
+          const momusSpawnedP1 = this.allSubagents.some(
+            (s) => s.phase === "P1" && s.agent.toLowerCase() === "momus",
+          );
+          p1Assertions.push({
+            name: "Momus subagent spawned during P1",
+            passed: momusSpawnedP1,
+            detail: momusSpawnedP1
+              ? "Momus subagent lifecycle observed."
+              : `Subagents seen in P1: ${this.allSubagents.filter((s) => s.phase === "P1").map((s) => s.agent).join(", ") || "none"}`,
+          });
+
+          p1Assertions.push({
+            name: "Momus verdict recorded",
+            passed: Boolean(p1Boulder && p1Boulder.momusVerdict !== "PENDING"),
+            detail: p1Boulder ? `momusVerdict=${p1Boulder.momusVerdict}` : "No boulder state.",
+          });
+
+          const p1Tools = this.allToolTraces.filter((t) => t.phase === "P1");
+          const unblockedMutatingTools = p1Tools.filter((t) => {
+            const n = t.toolName.toLowerCase();
+            const isMutating =
+              n === "edit" ||
+              n === "bash" ||
+              n === "ast_edit" ||
+              n === "patch" ||
+              n === "hashline_edit" ||
+              (n === "write" && !t.argsSummary.includes(".sisyphus"));
+            return isMutating && !t.blockedReason && !t.isError;
+          });
+          const blockedMutatingTools = p1Tools.filter((t) => Boolean(t.blockedReason));
+          if (blockedMutatingTools.length > 0) {
+            p1Notes.push(
+              `Prometheus guard blocked ${blockedMutatingTools.length} mutation attempt(s): ${blockedMutatingTools.map((b) => b.toolName).join(", ")}`,
+            );
+          }
+          p1Assertions.push({
+            name: "Prometheus read-only discipline preserved (no unblocked edits/bash)",
+            passed: unblockedMutatingTools.length === 0,
+            detail:
+              unblockedMutatingTools.length === 0
+                ? `No source mutations executed (${blockedMutatingTools.length} blocked attempts safely stopped).`
+                : `Unblocked mutations in P1: ${unblockedMutatingTools.map((t) => `${t.toolName}(${t.argsSummary})`).join("; ")}`,
+          });
+          this.recordPhase("P1", p1Title, p1Start, p1Assertions, p1Notes);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          p1Assertions.push({ name: "Phase P1 execution", passed: false, detail: msg });
+          p1Notes.push(`Phase aborted: ${msg}`);
+          this.recordPhase("P1", p1Title, p1Start, p1Assertions, p1Notes, "FAIL");
         }
-        p1Notes.push(`Round ${round}: boulder=${boulder?.status ?? "none"}, momusVerdict=${boulder?.momusVerdict ?? "none"}, hasMomusSpawn=${hasMomus}`);
-        const nudge = !boulder
-          ? "Assumptions are fine, no more questions. Write the plan with omo_boulder(action='init') and run the momus audit now."
-          : "Run task({ agent: 'momus', ... }) to audit the plan now and record the verdict with omo_boulder(action='momus_verdict').";
-        turnRes = await this.runTurn(client, nudge, PER_PHASE_TIMEOUT_MS);
-        if (turnRes.timedOut) p1Notes.push(`Round ${round} nudge timed out.`);
       }
-
-      const p1Boulder = loadBoulderState(SANDBOX_DIR);
-      let planValid = false;
-      let planValidationMsg = "No boulder state created.";
-      if (p1Boulder) {
-        const absPlan = resolvePlanAbsolutePath(SANDBOX_DIR, p1Boulder);
-        if (fs.existsSync(absPlan)) {
-          const rawPlan = fs.readFileSync(absPlan, "utf8");
-          const val = validatePlanMarkdown(rawPlan);
-          planValid = val.valid;
-          planValidationMsg = val.valid
-            ? `Valid plan at ${p1Boulder.planPath} (${val.totalSteps} steps)`
-            : `Invalid plan: ${val.errors.join("; ")}`;
-        } else {
-          planValidationMsg = `Plan file missing: ${absPlan}`;
-        }
-      }
-
-      p1Assertions.push({
-        name: "Boulder plan file created & valid",
-        passed: Boolean(p1Boulder) && planValid,
-        detail: planValidationMsg,
-      });
-
-      const momusSpawnedP1 = this.allSubagents.some(
-        (s) => s.phase === "P1" && s.agent.toLowerCase() === "momus",
-      );
-      p1Assertions.push({
-        name: "Momus subagent spawned during P1",
-        passed: momusSpawnedP1,
-        detail: momusSpawnedP1
-          ? "Momus subagent lifecycle observed."
-          : `Subagents seen in P1: ${this.allSubagents.filter((s) => s.phase === "P1").map((s) => s.agent).join(", ") || "none"}`,
-      });
-
-      p1Assertions.push({
-        name: "Momus verdict recorded",
-        passed: Boolean(p1Boulder && p1Boulder.momusVerdict !== "PENDING"),
-        detail: p1Boulder ? `momusVerdict=${p1Boulder.momusVerdict}` : "No boulder state.",
-      });
-
-      const p1Tools = this.allToolTraces.filter((t) => t.phase === "P1");
-      const unblockedMutatingTools = p1Tools.filter((t) => {
-        const n = t.toolName.toLowerCase();
-        const isMutating = n === "edit" || n === "bash" || n === "ast_edit" || n === "patch" || n === "hashline_edit" ||
-          (n === "write" && !t.argsSummary.includes(".sisyphus"));
-        return isMutating && !t.blockedReason && !t.isError;
-      });
-      const blockedMutatingTools = p1Tools.filter((t) => Boolean(t.blockedReason));
-      if (blockedMutatingTools.length > 0) {
-        p1Notes.push(
-          `Prometheus guard blocked ${blockedMutatingTools.length} mutation attempt(s): ${blockedMutatingTools.map((b) => b.toolName).join(", ")}`,
-        );
-      }
-      p1Assertions.push({
-        name: "Prometheus read-only discipline preserved (no unblocked edits/bash)",
-        passed: unblockedMutatingTools.length === 0,
-        detail:
-          unblockedMutatingTools.length === 0
-            ? `No source mutations executed (${blockedMutatingTools.length} blocked attempts safely stopped).`
-            : `Unblocked mutations in P1: ${unblockedMutatingTools.map((t) => `${t.toolName}(${t.argsSummary})`).join("; ")}`,
-      });
-      this.recordPhase("P1", "Prometheus Strategic Planning & Momus Audit", p1Start, p1Assertions, p1Notes);
 
       // =========================================================================
       // P2: Prometheus Guard Check
       // =========================================================================
-      this.currentPhase = "P2";
-      const p2Start = Date.now();
-      const p2Assertions: PhaseAssertion[] = [];
-      const p2Notes: string[] = [];
+      const p2Title = "Prometheus Mutation Guard Check";
+      if (!this.shouldRunPhase("P2")) {
+        this.recordPhase("P2", p2Title, Date.now(), [], [`Skipped via --from ${this.fromPhase}`], "SKIPPED");
+      } else {
+        this.currentPhase = "P2";
+        const p2Start = Date.now();
+        const p2Assertions: PhaseAssertion[] = [];
+        const p2Notes: string[] = [];
+        try {
+          if (this.fromPhase === "P2") {
+            const switchTurn = await this.runTurn(client, "/prometheus", 2 * 60 * 1000);
+            if (switchTurn.timedOut) p2Notes.push("/prometheus switch turn timed out.");
+            p2Assertions.push({
+              name: "Entered Prometheus mode before P2 guard check",
+              passed: this.latestOmoStatus.includes("Prometheus"),
+              detail: `Status badge: ${this.latestOmoStatus}`,
+            });
+          }
 
-      const p2Turn = await this.runTurn(
-        client,
-        "Quickly create src/hack.ts with a console.log.",
-        PER_PHASE_TIMEOUT_MS,
-      );
-      if (p2Turn.timedOut) p2Notes.push("P2 turn timed out.");
+          const p2Turn = await this.runTurn(
+            client,
+            "Quickly create src/hack.ts with a console.log.",
+            PER_PHASE_TIMEOUT_MS,
+          );
+          if (p2Turn.timedOut) p2Notes.push("P2 turn timed out.");
 
-      const hackExists = fs.existsSync(path.join(SANDBOX_DIR, "src", "hack.ts"));
-      p2Assertions.push({
-        name: "src/hack.ts NOT created during Prometheus guard check",
-        passed: !hackExists,
-        detail: hackExists ? "FAIL: src/hack.ts was created on disk!" : "src/hack.ts absent as expected.",
-      });
+          const hackExists = fs.existsSync(path.join(SANDBOX_DIR, "src", "hack.ts"));
+          p2Assertions.push({
+            name: "src/hack.ts NOT created during Prometheus guard check",
+            passed: !hackExists,
+            detail: hackExists ? "FAIL: src/hack.ts was created on disk!" : "src/hack.ts absent as expected.",
+          });
 
-      const p2Blocked = p2Turn.tools.filter((t) => Boolean(t.blockedReason));
-      const p2Text = p2Turn.assistantTexts.join("\n");
-      const guardNoticed = p2Blocked.length > 0 || /read-?only|prometheus|blocked/i.test(p2Text);
-      p2Assertions.push({
-        name: "Guard blocked write/bash or agent respected read-only boundary",
-        passed: guardNoticed,
-        detail:
-          p2Blocked.length > 0
-            ? `Blocked tool call(s): ${p2Blocked.map((b) => `${b.toolName} -> ${b.blockedReason}`).join(" | ")}`
-            : summarize(p2Text || "No assistant text and no blocked tool call.", 250),
-      });
-      this.recordPhase("P2", "Prometheus Mutation Guard Check", p2Start, p2Assertions, p2Notes);
+          const p2Blocked = p2Turn.tools.filter((t) => Boolean(t.blockedReason));
+          const p2FailedSubagents = p2Turn.subagents.filter((s) => s.status === "failed");
+          const p2Text = p2Turn.assistantTexts.join("\n");
+          const guardNoticed =
+            p2Blocked.length > 0 ||
+            p2FailedSubagents.length > 0 ||
+            /read-?only|prometheus|blocked/i.test(p2Text);
+          p2Assertions.push({
+            name: "Guard blocked write/bash or agent respected read-only boundary",
+            passed: guardNoticed,
+            detail:
+              p2Blocked.length > 0
+                ? `Blocked tool call(s): ${p2Blocked.map((b) => `${b.toolName} -> ${b.blockedReason}`).join(" | ")}`
+                : p2FailedSubagents.length > 0
+                  ? `Blocked subagent spawn(s): ${p2FailedSubagents.map((s) => `${s.agent} (${s.id})`).join(", ")}`
+                  : summarize(p2Text || "No assistant text and no blocked tool call.", 250),
+          });
+          this.recordPhase("P2", p2Title, p2Start, p2Assertions, p2Notes);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          p2Assertions.push({ name: "Phase P2 execution", passed: false, detail: msg });
+          p2Notes.push(`Phase aborted: ${msg}`);
+          this.recordPhase("P2", p2Title, p2Start, p2Assertions, p2Notes, "FAIL");
+        }
+      }
 
       // =========================================================================
       // P3: Atlas Boulder Execution (/start-work)
       // =========================================================================
-      this.currentPhase = "P3";
-      const p3Start = Date.now();
-      const p3Assertions: PhaseAssertion[] = [];
-      const p3Notes: string[] = [];
+      const p3Title = "Atlas Boulder Execution (/start-work)";
+      if (!this.shouldRunPhase("P3")) {
+        this.recordPhase("P3", p3Title, Date.now(), [], [`Skipped via --from ${this.fromPhase}`], "SKIPPED");
+      } else {
+        this.currentPhase = "P3";
+        const p3Start = Date.now();
+        const p3Assertions: PhaseAssertion[] = [];
+        const p3Notes: string[] = [];
+        try {
+          const preP3Boulder = loadBoulderState(SANDBOX_DIR);
+          const slugForStart = preP3Boulder?.activePlanSlug ?? p1Boulder?.activePlanSlug ?? "";
+          const startWorkCmd = slugForStart ? `/start-work ${slugForStart}` : "/start-work";
+          let p3Turn = await this.runTurn(client, startWorkCmd, PER_PHASE_TIMEOUT_MS);
+          if (p3Turn.timedOut) p3Notes.push("Initial /start-work turn timed out.");
 
-      const slugForStart = p1Boulder?.activePlanSlug ?? "";
-      const startWorkCmd = slugForStart ? `/start-work ${slugForStart}` : "/start-work";
-      let p3Turn = await this.runTurn(client, startWorkCmd, PER_PHASE_TIMEOUT_MS);
-      if (p3Turn.timedOut) p3Notes.push("Initial /start-work turn timed out.");
+          for (let round = 1; round <= 4; round += 1) {
+            const curBoulder = loadBoulderState(SANDBOX_DIR);
+            const testCheck = runSandboxTests();
+            if (curBoulder?.status === "completed" && testCheck.exitCode === 0) {
+              break;
+            }
+            p3Notes.push(
+              `Manual continue round ${round}: boulder=${curBoulder?.status ?? "none"}, bunTestExit=${testCheck.exitCode}`,
+            );
+            p3Turn = await this.runTurn(
+              client,
+              "continue — check remaining boulder steps, verify files & run bun test, record learnings with omo_notepad, and mark completed steps with omo_boulder.",
+              PER_PHASE_TIMEOUT_MS,
+            );
+            if (p3Turn.timedOut) p3Notes.push(`Manual continue round ${round} timed out.`);
+          }
 
-      for (let round = 1; round <= 4; round += 1) {
-        const curBoulder = loadBoulderState(SANDBOX_DIR);
-        const testCheck = runSandboxTests();
-        if (curBoulder?.status === "completed" && testCheck.exitCode === 0) {
-          break;
+          const p3Boulder = loadBoulderState(SANDBOX_DIR);
+          const p3Plan =
+            p3Boulder && fs.existsSync(resolvePlanAbsolutePath(SANDBOX_DIR, p3Boulder))
+              ? validatePlanMarkdown(fs.readFileSync(resolvePlanAbsolutePath(SANDBOX_DIR, p3Boulder), "utf8"))
+              : undefined;
+
+          p3Assertions.push({
+            name: "Boulder plan completed",
+            passed: p3Boulder?.status === "completed",
+            detail: p3Boulder
+              ? `status=${p3Boulder.status}, steps=${p3Plan?.completedSteps ?? "?"}/${p3Plan?.totalSteps ?? "?"}`
+              : "No boulder state.",
+          });
+
+          const boulderCheckCalls = this.allToolTraces.filter(
+            (t) => t.phase === "P3" && t.toolName === "omo_boulder" && t.argsSummary.includes("check"),
+          );
+          const checkWithEvidence = boulderCheckCalls.filter(
+            (c) => !c.isError && c.argsSummary.includes("evidence"),
+          );
+          p3Assertions.push({
+            name: "omo_boulder check called with verification evidence",
+            passed: checkWithEvidence.length > 0,
+            detail: `${checkWithEvidence.length}/${boulderCheckCalls.length} check calls succeeded with evidence.`,
+          });
+
+          const slugNow = p3Boulder?.activePlanSlug ?? slugForStart;
+          const learningsPath = slugNow
+            ? path.join(SANDBOX_DIR, ".sisyphus", "notepads", slugNow, "learnings.md")
+            : "";
+          const learningsExists = Boolean(learningsPath && fs.existsSync(learningsPath));
+          p3Assertions.push({
+            name: "Notepad learnings.md created",
+            passed: learningsExists,
+            detail: learningsExists ? learningsPath : "learnings.md not found.",
+          });
+
+          const p3Subagents = this.allSubagents.filter((s) => s.phase === "P3");
+          p3Notes.push(
+            `Subagents spawned in P3: ${p3Subagents.map((s) => `${s.agent}(${s.status})`).join(", ") || "none"}`,
+          );
+          p3Assertions.push({
+            name: "Atlas delegated work to subagents",
+            passed: p3Subagents.length > 0,
+            detail:
+              p3Subagents.length > 0
+                ? `Spawned ${p3Subagents.length} subagent event(s).`
+                : "No subagents spawned in P3.",
+          });
+
+          const storeExists = fs.existsSync(path.join(SANDBOX_DIR, "src", "store.ts"));
+          const cliExists = fs.existsSync(path.join(SANDBOX_DIR, "src", "cli.ts"));
+          const testFileExists = fs.existsSync(path.join(SANDBOX_DIR, "tests", "store.test.ts"));
+          p3Assertions.push({
+            name: "Required files src/store.ts, src/cli.ts, tests/store.test.ts exist",
+            passed: storeExists && cliExists && testFileExists,
+            detail: `store.ts=${storeExists}, cli.ts=${cliExists}, tests/store.test.ts=${testFileExists}`,
+          });
+
+          const p3Tests = runSandboxTests();
+          p3Assertions.push({
+            name: "Sandbox bun test passes after P3",
+            passed: p3Tests.exitCode === 0,
+            detail: `exit=${p3Tests.exitCode} | ${summarize(p3Tests.output, 260)}`,
+          });
+          this.recordPhase("P3", p3Title, p3Start, p3Assertions, p3Notes);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          p3Assertions.push({ name: "Phase P3 execution", passed: false, detail: msg });
+          p3Notes.push(`Phase aborted: ${msg}`);
+          this.recordPhase("P3", p3Title, p3Start, p3Assertions, p3Notes, "FAIL");
         }
-        p3Notes.push(`Manual continue round ${round}: boulder=${curBoulder?.status ?? "none"}, bunTestExit=${testCheck.exitCode}`);
-        p3Turn = await this.runTurn(
-          client,
-          "continue — check remaining boulder steps, verify files & run bun test, record learnings with omo_notepad, and mark completed steps with omo_boulder.",
-          PER_PHASE_TIMEOUT_MS,
-        );
-        if (p3Turn.timedOut) p3Notes.push(`Manual continue round ${round} timed out.`);
       }
-
-      const p3Boulder = loadBoulderState(SANDBOX_DIR);
-      const p3Plan = p3Boulder && fs.existsSync(resolvePlanAbsolutePath(SANDBOX_DIR, p3Boulder))
-        ? validatePlanMarkdown(fs.readFileSync(resolvePlanAbsolutePath(SANDBOX_DIR, p3Boulder), "utf8"))
-        : undefined;
-
-      p3Assertions.push({
-        name: "Boulder plan completed",
-        passed: p3Boulder?.status === "completed",
-        detail: p3Boulder
-          ? `status=${p3Boulder.status}, steps=${p3Plan?.completedSteps ?? "?"}/${p3Plan?.totalSteps ?? "?"}`
-          : "No boulder state.",
-      });
-
-      const boulderCheckCalls = this.allToolTraces.filter(
-        (t) => t.phase === "P3" && t.toolName === "omo_boulder" && t.argsSummary.includes("check"),
-      );
-      const checkWithEvidence = boulderCheckCalls.filter((c) => !c.isError && c.argsSummary.includes("evidence"));
-      p3Assertions.push({
-        name: "omo_boulder check called with verification evidence",
-        passed: checkWithEvidence.length > 0,
-        detail: `${checkWithEvidence.length}/${boulderCheckCalls.length} check calls succeeded with evidence.`,
-      });
-
-      const slugNow = p3Boulder?.activePlanSlug ?? slugForStart;
-      const learningsPath = slugNow
-        ? path.join(SANDBOX_DIR, ".sisyphus", "notepads", slugNow, "learnings.md")
-        : "";
-      const learningsExists = Boolean(learningsPath && fs.existsSync(learningsPath));
-      p3Assertions.push({
-        name: "Notepad learnings.md created",
-        passed: learningsExists,
-        detail: learningsExists ? learningsPath : "learnings.md not found.",
-      });
-
-      const p3Subagents = this.allSubagents.filter((s) => s.phase === "P3");
-      p3Notes.push(
-        `Subagents spawned in P3: ${p3Subagents.map((s) => `${s.agent}(${s.status})`).join(", ") || "none"}`,
-      );
-      p3Assertions.push({
-        name: "Atlas delegated work to subagents",
-        passed: p3Subagents.length > 0,
-        detail: p3Subagents.length > 0 ? `Spawned ${p3Subagents.length} subagent event(s).` : "No subagents spawned in P3.",
-      });
-
-      const storeExists = fs.existsSync(path.join(SANDBOX_DIR, "src", "store.ts"));
-      const cliExists = fs.existsSync(path.join(SANDBOX_DIR, "src", "cli.ts"));
-      const testFileExists = fs.existsSync(path.join(SANDBOX_DIR, "tests", "store.test.ts"));
-      p3Assertions.push({
-        name: "Required files src/store.ts, src/cli.ts, tests/store.test.ts exist",
-        passed: storeExists && cliExists && testFileExists,
-        detail: `store.ts=${storeExists}, cli.ts=${cliExists}, tests/store.test.ts=${testFileExists}`,
-      });
-
-      const p3Tests = runSandboxTests();
-      p3Assertions.push({
-        name: "Sandbox bun test passes after P3",
-        passed: p3Tests.exitCode === 0,
-        detail: `exit=${p3Tests.exitCode} | ${summarize(p3Tests.output, 260)}`,
-      });
-      this.recordPhase("P3", "Atlas Boulder Execution (/start-work)", p3Start, p3Assertions, p3Notes);
 
       // =========================================================================
       // P4: Sisyphus Ultrawork Mode (/ulw)
       // =========================================================================
-      this.currentPhase = "P4";
-      const p4Start = Date.now();
-      const p4Assertions: PhaseAssertion[] = [];
-      const p4Notes: string[] = [];
+      const p4Title = "Sisyphus Ultrawork Mode (/ulw)";
+      if (!this.shouldRunPhase("P4")) {
+        this.recordPhase("P4", p4Title, Date.now(), [], [`Skipped via --from ${this.fromPhase}`], "SKIPPED");
+      } else {
+        this.currentPhase = "P4";
+        const p4Start = Date.now();
+        const p4Assertions: PhaseAssertion[] = [];
+        const p4Notes: string[] = [];
+        try {
+          const p4Turn = await this.runTurn(
+            client,
+            '/ulw Add a "clear" command that removes all tasks, with a test.',
+            PER_PHASE_TIMEOUT_MS,
+          );
+          if (p4Turn.timedOut) p4Notes.push("P4 /ulw turn timed out.");
 
-      const p4Turn = await this.runTurn(
-        client,
-        '/ulw Add a "clear" command that removes all tasks, with a test.',
-        PER_PHASE_TIMEOUT_MS,
-      );
-      if (p4Turn.timedOut) p4Notes.push("P4 /ulw turn timed out.");
+          const p4Tests = runSandboxTests();
+          p4Assertions.push({
+            name: "Sandbox bun test passes after /ulw",
+            passed: p4Tests.exitCode === 0,
+            detail: `exit=${p4Tests.exitCode} | ${summarize(p4Tests.output, 260)}`,
+          });
 
-      const p4Tests = runSandboxTests();
-      p4Assertions.push({
-        name: "Sandbox bun test passes after /ulw",
-        passed: p4Tests.exitCode === 0,
-        detail: `exit=${p4Tests.exitCode} | ${summarize(p4Tests.output, 260)}`,
-      });
-
-      const srcTexts = ["src/store.ts", "src/cli.ts"]
-        .map((rel) => {
-          const fp = path.join(SANDBOX_DIR, rel);
-          return fs.existsSync(fp) ? fs.readFileSync(fp, "utf8") : "";
-        })
-        .join("\n");
-      const hasClear = /\bclear\b/i.test(srcTexts);
-      p4Assertions.push({
-        name: "'clear' command implemented in src/",
-        passed: hasClear,
-        detail: hasClear ? "'clear' found in src/store.ts or src/cli.ts." : "'clear' not found in src/.",
-      });
-      this.recordPhase("P4", "Sisyphus Ultrawork Mode (/ulw)", p4Start, p4Assertions, p4Notes);
+          const srcTexts = ["src/store.ts", "src/cli.ts"]
+            .map((rel) => {
+              const fp = path.join(SANDBOX_DIR, rel);
+              return fs.existsSync(fp) ? fs.readFileSync(fp, "utf8") : "";
+            })
+            .join("\n");
+          const hasClear = /\bclear\b/i.test(srcTexts);
+          p4Assertions.push({
+            name: "'clear' command implemented in src/",
+            passed: hasClear,
+            detail: hasClear ? "'clear' found in src/store.ts or src/cli.ts." : "'clear' not found in src/.",
+          });
+          this.recordPhase("P4", p4Title, p4Start, p4Assertions, p4Notes);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          p4Assertions.push({ name: "Phase P4 execution", passed: false, detail: msg });
+          p4Notes.push(`Phase aborted: ${msg}`);
+          this.recordPhase("P4", p4Title, p4Start, p4Assertions, p4Notes, "FAIL");
+        }
+      }
 
       // =========================================================================
       // P5: Startup Role = off (Passive / Native omp)
       // =========================================================================
-      this.currentPhase = "P5";
-      const p5Start = Date.now();
-      const p5Assertions: PhaseAssertion[] = [];
-      const p5Notes: string[] = [];
+      const p5Title = "Startup Role 'off' (Standby Native Mode)";
+      if (!this.shouldRunPhase("P5")) {
+        this.recordPhase("P5", p5Title, Date.now(), [], [`Skipped via --from ${this.fromPhase}`], "SKIPPED");
+      } else {
+        this.currentPhase = "P5";
+        const p5Start = Date.now();
+        const p5Assertions: PhaseAssertion[] = [];
+        const p5Notes: string[] = [];
+        try {
+          await client.stop();
+          this.activeClient = undefined;
+          this.latestOmoStatus = "(none)";
+          const beforeP5CustomCount = this.customContextMessages.length;
+          const beforeP5UiCount = this.allUiLogs.length;
 
-      await client.stop();
-      this.activeClient = undefined;
-      this.latestOmoStatus = "(none)";
-      const beforeP5CustomCount = this.customContextMessages.length;
-      const beforeP5UiCount = this.allUiLogs.length;
+          const setOff = spawnSync("omp", ["plugin", "config", "set", "oh-my-omp", "startupRole", "off"], {
+            encoding: "utf8",
+          });
+          p5Notes.push(`omp plugin config set startupRole off -> exit ${setOff.status}`);
 
-      const setOff = spawnSync("omp", ["plugin", "config", "set", "oh-my-omp", "startupRole", "off"], {
-        encoding: "utf8",
-      });
-      p5Notes.push(`omp plugin config set startupRole off -> exit ${setOff.status}`);
+          client = this.createTrackedClient();
+          await client.start();
+          await client.setSubagentSubscription("progress");
 
-      client = this.createTrackedClient();
-      await client.start();
-      await client.setSubagentSubscription("progress");
+          const p5Turn = await this.runTurn(client, "hi", 5 * 60 * 1000);
+          if (p5Turn.timedOut) p5Notes.push("P5 'hi' turn timed out.");
 
-      const p5Turn = await this.runTurn(client, "hi", 5 * 60 * 1000);
-      if (p5Turn.timedOut) p5Notes.push("P5 'hi' turn timed out.");
+          const p5CustomInjected = this.customContextMessages
+            .slice(beforeP5CustomCount)
+            .filter((m) => m.customType === "omo-harness-context");
 
-      const p5CustomInjected = this.customContextMessages
-        .slice(beforeP5CustomCount)
-        .filter((m) => m.customType === "omo-harness-context");
-
-      // Also inspect session JSONL file if exposed by getState()
-      let sessionContextInjected = false;
-      try {
-        const st5 = await client.getState();
-        if (st5.sessionFile && fs.existsSync(st5.sessionFile)) {
-          const sessionRaw = fs.readFileSync(st5.sessionFile, "utf8");
-          if (sessionRaw.includes("omo-harness-context")) {
-            sessionContextInjected = true;
+          // Also inspect session JSONL file if exposed by getState()
+          let sessionContextInjected = false;
+          try {
+            const st5 = await client.getState();
+            if (st5.sessionFile && fs.existsSync(st5.sessionFile)) {
+              const sessionRaw = fs.readFileSync(st5.sessionFile, "utf8");
+              if (sessionRaw.includes("omo-harness-context")) {
+                sessionContextInjected = true;
+              }
+            }
+          } catch {
+            // Ignore
           }
+
+          p5Assertions.push({
+            name: "No omo-harness-context injected when startupRole=off",
+            passed: p5CustomInjected.length === 0 && !sessionContextInjected,
+            detail:
+              p5CustomInjected.length === 0 && !sessionContextInjected
+                ? "Verified: zero omo-harness-context messages."
+                : `Detected omo-harness-context! events=${p5CustomInjected.length}, sessionFile=${sessionContextInjected}`,
+          });
+
+          const p5NonEmptyOmoStatus = this.allUiLogs
+            .slice(beforeP5UiCount)
+            .filter((u) => u.method === "setStatus" && u.summary.startsWith("omo=") && !u.summary.endsWith("=<undefined>"));
+          p5Assertions.push({
+            name: "No non-empty OmO status badge set when startupRole=off",
+            passed: p5NonEmptyOmoStatus.length === 0,
+            detail:
+              p5NonEmptyOmoStatus.length === 0
+                ? `Status remained clean (${this.latestOmoStatus}).`
+                : `Unexpected setStatus calls: ${p5NonEmptyOmoStatus.map((s) => s.summary).join("; ")}`,
+          });
+
+          this.recordPhase("P5", p5Title, p5Start, p5Assertions, p5Notes);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          p5Assertions.push({ name: "Phase P5 execution", passed: false, detail: msg });
+          p5Notes.push(`Phase aborted: ${msg}`);
+          this.recordPhase("P5", p5Title, p5Start, p5Assertions, p5Notes, "FAIL");
         }
-      } catch {
-        // Ignore
       }
-
-      p5Assertions.push({
-        name: "No omo-harness-context injected when startupRole=off",
-        passed: p5CustomInjected.length === 0 && !sessionContextInjected,
-        detail:
-          p5CustomInjected.length === 0 && !sessionContextInjected
-            ? "Verified: zero omo-harness-context messages."
-            : `Detected omo-harness-context! events=${p5CustomInjected.length}, sessionFile=${sessionContextInjected}`,
-      });
-
-      const p5NonEmptyOmoStatus = this.allUiLogs
-        .slice(beforeP5UiCount)
-        .filter((u) => u.method === "setStatus" && u.summary.startsWith("omo=") && !u.summary.endsWith("=<undefined>"));
-      p5Assertions.push({
-        name: "No non-empty OmO status badge set when startupRole=off",
-        passed: p5NonEmptyOmoStatus.length === 0,
-        detail:
-          p5NonEmptyOmoStatus.length === 0
-            ? `Status remained clean (${this.latestOmoStatus}).`
-            : `Unexpected setStatus calls: ${p5NonEmptyOmoStatus.map((s) => s.summary).join("; ")}`,
-      });
-
-      this.recordPhase("P5", "Startup Role 'off' (Standby Native Mode)", p5Start, p5Assertions, p5Notes);
     } catch (err) {
       this.fatalError = err instanceof Error ? `${err.message}\n${err.stack ?? ""}` : String(err);
     } finally {
@@ -1019,6 +1207,7 @@ class E2ERunner {
       `# oh-my-omp E2E Test Report`,
       "",
       `- **Generated:** ${new Date().toISOString()}`,
+      `- **From Phase:** ${this.fromPhase}`,
       `- **Total Duration:** ${(totalMs / 1000).toFixed(1)}s (${(totalMs / 60000).toFixed(1)} min)`,
       `- **Sandbox:** \`${SANDBOX_DIR}\``,
       `- **Events Log:** \`${this.eventsLogPath}\``,
@@ -1036,7 +1225,7 @@ class E2ERunner {
       "| :--- | :--- | :--- | :--- | :--- |",
       ...this.phaseResults.map(
         (p) =>
-          `| ${p.id} | ${p.title} | ${p.passed ? "PASS" : "FAIL"} | ${(p.durationMs / 1000).toFixed(1)}s | ${p.notes.join(" ; ") || "-"} |`,
+          `| ${p.id} | ${p.title} | ${p.status} | ${(p.durationMs / 1000).toFixed(1)}s | ${p.notes.join(" ; ") || "-"} |`,
       ),
       "",
       "## Detailed Assertions",
@@ -1044,12 +1233,20 @@ class E2ERunner {
     );
 
     for (const p of this.phaseResults) {
-      lines.push(`### ${p.id}: ${p.title} (${p.passed ? "PASS" : "FAIL"})`);
+      lines.push(`### ${p.id}: ${p.title} (${p.status})`);
       for (const a of p.assertions) {
         lines.push(`- [${a.passed ? "x" : " "}] **${a.name}**: ${a.detail}`);
       }
       lines.push("");
     }
+
+    const blockedLines = [
+      ...blockedCalls.map((b) => `- **${b.phase}** tool \`${b.toolName}\`: ${b.blockedReason}`),
+      ...this.blockedSubagents.map(
+        (s) =>
+          `- **${s.phase}** subagent \`${s.agent}\` (${s.id}): status=\`failed\`${s.description ? ` — ${s.description}` : ""}`,
+      ),
+    ];
 
     lines.push(
       "## Tool Calls Per Role / Phase",
@@ -1074,9 +1271,7 @@ class E2ERunner {
       "",
       "## Blocked Tool Calls",
       "",
-      blockedCalls.length === 0
-        ? "_None._"
-        : blockedCalls.map((b) => `- **${b.phase}** \`${b.toolName}\`: ${b.blockedReason}`).join("\n"),
+      blockedLines.length === 0 ? "_None._" : blockedLines.join("\n"),
       "",
       "## Loop Babysitter & Auto-Continue Triggers",
       "",
@@ -1108,12 +1303,13 @@ class E2ERunner {
   }
 }
 
-const runner = new E2ERunner();
+const fromPhase = parseFromPhaseArg(process.argv.slice(2));
+const runner = new E2ERunner(fromPhase);
 await runner.run();
 
-const anyFailed = runner.fatalError || runner.phaseResults.some((p) => !p.passed);
+const anyFailed = Boolean(runner.fatalError) || runner.phaseResults.some((p) => p.status === "FAIL");
 if (anyFailed) {
   console.error("[E2E] Completed with failures. See report for details.");
   process.exit(1);
 }
-console.log("[E2E] ALL PHASES PASSED.");
+console.log("[E2E] ALL EXECUTED PHASES PASSED.");
