@@ -1,6 +1,6 @@
 {
   "name": "oh-my-omp",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Classic Oh My OpenAgent (Sisyphus, Prometheus, Atlas, Hephaestus + specialist roster & categories) orchestration harness for Oh My Pi (omp), optimized for vLLM and llama.cpp.",
   "type": "module",
   "license": "MIT",
@@ -32,7 +32,7 @@
   },
   "omp": {
     "name": "oh-my-omp",
-    "version": "0.1.0",
+    "version": "0.1.1",
     "description": "Classic Oh My OpenAgent multi-agent discipline workflow (Prometheus -> Momus -> Atlas/Sisyphus) for Oh My Pi with /omo-models auto-discovery routing.",
     "extensions": [
       "./dist/index.js"
