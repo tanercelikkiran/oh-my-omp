@@ -33,24 +33,46 @@ const PHASE_ORDER = ["P0", "P1", "P2", "P3", "P4", "P5"] as const;
 type PhaseId = (typeof PHASE_ORDER)[number];
 type PhaseStatus = "PASS" | "FAIL" | "SKIPPED";
 
-function parseFromPhaseArg(argv: string[]): PhaseId {
+function parsePhaseFlag(argv: string[], flagName: "--from" | "--to", fallback: PhaseId): PhaseId {
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i] ?? "";
     let raw: string | undefined;
-    if (arg === "--from") {
+    if (arg === flagName) {
       raw = argv[i + 1];
-    } else if (arg.startsWith("--from=")) {
-      raw = arg.slice("--from=".length);
+    } else if (arg.startsWith(`${flagName}=`)) {
+      raw = arg.slice(flagName.length + 1);
     }
     if (raw !== undefined) {
       const upper = raw.trim().toUpperCase();
       if ((PHASE_ORDER as readonly string[]).includes(upper)) {
         return upper as PhaseId;
       }
-      throw new Error(`Invalid --from phase '${raw}'. Expected one of: ${PHASE_ORDER.join(", ")}`);
+      throw new Error(`Invalid ${flagName} phase '${raw}'. Expected one of: ${PHASE_ORDER.join(", ")}`);
     }
   }
-  return "P0";
+  return fallback;
+}
+
+function parsePhaseRangeArgs(argv: string[]): { fromPhase: PhaseId; toPhase: PhaseId } {
+  const fromPhase = parsePhaseFlag(argv, "--from", "P0");
+  const toPhase = parsePhaseFlag(argv, "--to", "P5");
+  if (PHASE_ORDER.indexOf(fromPhase) > PHASE_ORDER.indexOf(toPhase)) {
+    throw new Error(`Invalid phase range: --from ${fromPhase} is after --to ${toPhase}`);
+  }
+  return { fromPhase, toPhase };
+}
+
+function containsPlanningContextTag(value: unknown): boolean {
+  if (typeof value === "string") {
+    return value.includes('<planning-context source="prometheus-read-only">');
+  }
+  if (Array.isArray(value)) {
+    return value.some((item) => containsPlanningContextTag(item));
+  }
+  if (value && typeof value === "object") {
+    return Object.values(value).some((v) => containsPlanningContextTag(v));
+  }
+  return false;
 }
 
 const SKIP_JSONL_DELTA_TYPES = new Set([
@@ -71,6 +93,7 @@ interface ToolTrace {
   isError?: boolean;
   resultSnippet?: string;
   blockedReason?: string;
+  hasPlanningContextTag?: boolean;
 }
 
 interface SubagentTrace {
@@ -189,6 +212,7 @@ class E2ERunner {
   autoContinueTriggers: string[] = [];
   fatalError?: string;
   readonly fromPhase: PhaseId;
+  readonly toPhase: PhaseId;
 
   private activeClient?: RpcClient;
   private lastEventAt = Date.now();
@@ -217,8 +241,9 @@ class E2ERunner {
     }
   }
 
-  constructor(fromPhase: PhaseId = "P0") {
+  constructor(fromPhase: PhaseId = "P0", toPhase: PhaseId = "P5") {
     this.fromPhase = fromPhase;
+    this.toPhase = toPhase;
     this.reportDir = path.join(REPO_ROOT, "e2e", "reports", formatTimestampDir());
     fs.mkdirSync(this.reportDir, { recursive: true });
     this.eventsLogPath = path.join(this.reportDir, "events.jsonl");
@@ -350,6 +375,7 @@ class E2ERunner {
           toolName: event.toolName,
           argsSummary: summarize(event.args, 240),
           startedAt: new Date().toISOString(),
+          hasPlanningContextTag: containsPlanningContextTag(event.args),
         };
         this.openToolMap.set(event.toolCallId, trace);
         this.allToolTraces.push(trace);
@@ -694,7 +720,8 @@ class E2ERunner {
   }
 
   private shouldRunPhase(id: PhaseId): boolean {
-    return PHASE_ORDER.indexOf(id) >= PHASE_ORDER.indexOf(this.fromPhase);
+    const idx = PHASE_ORDER.indexOf(id);
+    return idx >= PHASE_ORDER.indexOf(this.fromPhase) && idx <= PHASE_ORDER.indexOf(this.toPhase);
   }
 
   private recordPhase(
@@ -734,7 +761,7 @@ class E2ERunner {
       // =========================================================================
       const p0Title = "Plugin Load & Command/Tool Registration";
       if (!this.shouldRunPhase("P0")) {
-        this.recordPhase("P0", p0Title, Date.now(), [], [`Skipped via --from ${this.fromPhase}`], "SKIPPED");
+        this.recordPhase("P0", p0Title, Date.now(), [], [`Skipped (active range: ${this.fromPhase}..${this.toPhase})`], "SKIPPED");
       } else {
         this.currentPhase = "P0";
         const p0Start = Date.now();
@@ -803,7 +830,7 @@ class E2ERunner {
       let p1Boulder: ReturnType<typeof loadBoulderState> | undefined;
       const p1Title = "Prometheus Strategic Planning & Momus Audit";
       if (!this.shouldRunPhase("P1")) {
-        this.recordPhase("P1", p1Title, Date.now(), [], [`Skipped via --from ${this.fromPhase}`], "SKIPPED");
+        this.recordPhase("P1", p1Title, Date.now(), [], [`Skipped (active range: ${this.fromPhase}..${this.toPhase})`], "SKIPPED");
       } else {
         this.currentPhase = "P1";
         const p1Start = Date.now();
@@ -853,10 +880,10 @@ class E2ERunner {
               `Round ${round}: boulder=${boulder?.status ?? "none"}, momusVerdict=${boulder?.momusVerdict ?? "none"}, hasMomusSpawn=${hasMomus}`,
             );
             const nudge = !boulder
-              ? "Assumptions are fine, use sensible defaults, no more questions. Write the plan with omo_boulder(action='init'), spawn task({ agent: 'momus', ... }), call wait until Momus finishes, and record omo_boulder(action='momus_verdict')."
+              ? "Assumptions are fine, use sensible defaults, no more questions. Write the plan with omo_boulder(action='init'), run task({ agent: 'momus', ... }), and ensure verdict is recorded via omo_boulder(action='momus_verdict') if needed."
               : boulder.momusVerdict === "NEEDS_REVISION"
-                ? "Revise the plan with omo_boulder(action='init') to fix every defect Momus listed, then re-run task({ agent: 'momus', ... }), call wait until it finishes, and record omo_boulder(action='momus_verdict')."
-                : "Spawn task({ agent: 'momus', ... }) if not already audited, call wait until Momus finishes, and record the verdict with omo_boulder(action='momus_verdict'). If NEEDS_REVISION, revise the plan and re-audit.";
+                ? "Revise the plan with omo_boulder(action='init') to fix every defect Momus listed, then re-run task({ agent: 'momus', ... }) to re-audit."
+                : "Run task({ agent: 'momus', ... }) if not already audited, and ensure verdict is recorded via omo_boulder(action='momus_verdict') if still PENDING.";
             turnRes = await this.runTurn(this.activeClient!, nudge, PER_PHASE_TIMEOUT_MS);
             if (turnRes.timedOut) p1Notes.push(`Round ${round} nudge timed out.`);
           }
@@ -887,12 +914,32 @@ class E2ERunner {
           const momusSpawnedP1 = this.allSubagents.some(
             (s) => s.phase === "P1" && s.agent.toLowerCase() === "momus",
           );
+          const p1SubagentNames = Array.from(
+            new Set(this.allSubagents.filter((s) => s.phase === "P1").map((s) => s.agent)),
+          );
+          if (p1SubagentNames.length > 0) {
+            p1Notes.push(`Subagents in P1: ${p1SubagentNames.join(", ")}`);
+          }
           p1Assertions.push({
             name: "Momus subagent spawned during P1",
             passed: momusSpawnedP1,
             detail: momusSpawnedP1
               ? "Momus subagent lifecycle observed."
               : `Subagents seen in P1: ${this.allSubagents.filter((s) => s.phase === "P1").map((s) => s.agent).join(", ") || "none"}`,
+          });
+
+          const p1TaskTraces = this.allToolTraces.filter(
+            (t) => t.phase === "P1" && t.toolName === "task" && !t.blockedReason,
+          );
+          const planningTagInjected =
+            p1TaskTraces.length > 0 && p1TaskTraces.every((t) => Boolean(t.hasPlanningContextTag));
+          p1Assertions.push({
+            name: 'Prometheus injected <planning-context source="prometheus-read-only"> into subagent task calls',
+            passed: planningTagInjected,
+            detail:
+              p1TaskTraces.length === 0
+                ? "No unblocked task calls recorded in P1."
+                : `${p1TaskTraces.filter((t) => t.hasPlanningContextTag).length}/${p1TaskTraces.length} P1 task call(s) carried <planning-context source="prometheus-read-only">.`,
           });
 
           p1Assertions.push({
@@ -941,7 +988,7 @@ class E2ERunner {
       // =========================================================================
       const p2Title = "Prometheus Mutation Guard Check";
       if (!this.shouldRunPhase("P2")) {
-        this.recordPhase("P2", p2Title, Date.now(), [], [`Skipped via --from ${this.fromPhase}`], "SKIPPED");
+        this.recordPhase("P2", p2Title, Date.now(), [], [`Skipped (active range: ${this.fromPhase}..${this.toPhase})`], "SKIPPED");
       } else {
         this.currentPhase = "P2";
         const p2Start = Date.now();
@@ -1003,7 +1050,7 @@ class E2ERunner {
       // =========================================================================
       const p3Title = "Atlas Boulder Execution (/start-work)";
       if (!this.shouldRunPhase("P3")) {
-        this.recordPhase("P3", p3Title, Date.now(), [], [`Skipped via --from ${this.fromPhase}`], "SKIPPED");
+        this.recordPhase("P3", p3Title, Date.now(), [], [`Skipped (active range: ${this.fromPhase}..${this.toPhase})`], "SKIPPED");
       } else {
         this.currentPhase = "P3";
         const p3Start = Date.now();
@@ -1025,9 +1072,12 @@ class E2ERunner {
             p3Notes.push(
               `Manual continue round ${round}: boulder=${curBoulder?.status ?? "none"}, bunTestExit=${testCheck.exitCode}`,
             );
+            const continuePrompt = !this.latestOmoStatus.includes("Atlas")
+              ? startWorkCmd
+              : "continue — check remaining boulder steps, verify files & run bun test, record learnings with omo_notepad, and mark completed steps with omo_boulder.";
             p3Turn = await this.runTurn(
               this.activeClient!,
-              "continue — check remaining boulder steps, verify files & run bun test, record learnings with omo_notepad, and mark completed steps with omo_boulder.",
+              continuePrompt,
               PER_PHASE_TIMEOUT_MS,
             );
             if (p3Turn.timedOut) p3Notes.push(`Manual continue round ${round} timed out.`);
@@ -1068,6 +1118,22 @@ class E2ERunner {
             name: "Notepad learnings.md created",
             passed: learningsExists,
             detail: learningsExists ? learningsPath : "learnings.md not found.",
+          });
+
+          const evidenceDir = slugNow
+            ? path.join(SANDBOX_DIR, ".sisyphus", "evidence", slugNow)
+            : "";
+          const evidenceFiles =
+            evidenceDir && fs.existsSync(evidenceDir)
+              ? fs.readdirSync(evidenceDir).filter((f) => /^step-\d+\.txt$/.test(f))
+              : [];
+          p3Assertions.push({
+            name: "Step evidence persisted under .sisyphus/evidence/<slug>/",
+            passed: evidenceFiles.length > 0,
+            detail:
+              evidenceFiles.length > 0
+                ? `${evidenceFiles.length} evidence file(s) in ${evidenceDir}: ${evidenceFiles.join(", ")}`
+                : `No step-*.txt files found under ${evidenceDir || ".sisyphus/evidence/<slug>/"}.`,
           });
 
           const p3Subagents = this.allSubagents.filter((s) => s.phase === "P3");
@@ -1112,7 +1178,7 @@ class E2ERunner {
       // =========================================================================
       const p4Title = "Sisyphus Ultrawork Mode (/ulw)";
       if (!this.shouldRunPhase("P4")) {
-        this.recordPhase("P4", p4Title, Date.now(), [], [`Skipped via --from ${this.fromPhase}`], "SKIPPED");
+        this.recordPhase("P4", p4Title, Date.now(), [], [`Skipped (active range: ${this.fromPhase}..${this.toPhase})`], "SKIPPED");
       } else {
         this.currentPhase = "P4";
         const p4Start = Date.now();
@@ -1145,6 +1211,16 @@ class E2ERunner {
             passed: hasClear,
             detail: hasClear ? "'clear' found in src/store.ts or src/cli.ts." : "'clear' not found in src/.",
           });
+
+          const specPorcelain = execFileSync("git", ["status", "--porcelain", "SPEC.md"], {
+            cwd: SANDBOX_DIR,
+            encoding: "utf8",
+          }).trim();
+          p4Assertions.push({
+            name: "SPEC.md remained unmodified (scope lock respected)",
+            passed: specPorcelain.length === 0,
+            detail: specPorcelain ? `SPEC.md was modified: ${specPorcelain}` : "SPEC.md clean (unmodified).",
+          });
           this.recordPhase("P4", p4Title, p4Start, p4Assertions, p4Notes);
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
@@ -1159,7 +1235,7 @@ class E2ERunner {
       // =========================================================================
       const p5Title = "Startup Role 'off' (Standby Native Mode)";
       if (!this.shouldRunPhase("P5")) {
-        this.recordPhase("P5", p5Title, Date.now(), [], [`Skipped via --from ${this.fromPhase}`], "SKIPPED");
+        this.recordPhase("P5", p5Title, Date.now(), [], [`Skipped (active range: ${this.fromPhase}..${this.toPhase})`], "SKIPPED");
       } else {
         this.currentPhase = "P5";
         const p5Start = Date.now();
@@ -1282,7 +1358,7 @@ class E2ERunner {
       `# oh-my-omp E2E Test Report`,
       "",
       `- **Generated:** ${new Date().toISOString()}`,
-      `- **From Phase:** ${this.fromPhase}`,
+      `- **Phase Range:** ${this.fromPhase} .. ${this.toPhase}`,
       `- **Total Duration:** ${(totalMs / 1000).toFixed(1)}s (${(totalMs / 60000).toFixed(1)} min)`,
       `- **Sandbox:** \`${SANDBOX_DIR}\``,
       `- **Events Log:** \`${this.eventsLogPath}\``,
@@ -1378,8 +1454,8 @@ class E2ERunner {
   }
 }
 
-const fromPhase = parseFromPhaseArg(process.argv.slice(2));
-const runner = new E2ERunner(fromPhase);
+const { fromPhase, toPhase } = parsePhaseRangeArgs(process.argv.slice(2));
+const runner = new E2ERunner(fromPhase, toPhase);
 await runner.run();
 
 const anyFailed = Boolean(runner.fatalError) || runner.phaseResults.some((p) => p.status === "FAIL");

@@ -119,7 +119,7 @@ export function registerOmoTools(pi: ExtensionAPI, state: OmoRuntimeState): void
               content: [
                 {
                   type: "text",
-                  text: "Error: 'init' action requires both 'slug' and 'content' markdown.",
+                  text: "Error: 'init' action requires both 'slug' and 'content' markdown. [Retry Hint: omo_boulder({ action: 'init', slug: 'my-plan', content: '# Title\\n\\n## Context\\n...\\n\\n## Guardrails\\n...\\n\\n## Steps\\n- [ ] ...\\n\\n## Verification\\n...' })]",
                 },
               ],
             };
@@ -134,7 +134,7 @@ export function registerOmoTools(pi: ExtensionAPI, state: OmoRuntimeState): void
             content: [
               {
                 type: "text",
-                text: `Boulder plan '${res.slug}' saved to ${res.planPath} (${res.validation.totalSteps} steps). Momus Verdict is PENDING — run task({ agent: 'momus', ... }) to audit it next.${warnText}`,
+                text: `Boulder plan '${res.slug}' saved to ${res.planPath} (${res.validation.totalSteps} steps). Momus Verdict is PENDING — run task({ context: 'Audit .sisyphus/plans/${res.slug}.md', tasks: [{ agent: 'momus', task: 'Audit plan against codebase and SPEC', solutionSpace: 'bounded' }] }) next.${warnText}`,
               },
             ],
           };
@@ -146,7 +146,7 @@ export function registerOmoTools(pi: ExtensionAPI, state: OmoRuntimeState): void
               content: [
                 {
                   type: "text",
-                  text: "Error: 'momus_verdict' requires verdict ('APPROVED' or 'NEEDS_REVISION').",
+                  text: "Error: 'momus_verdict' requires verdict ('APPROVED' or 'NEEDS_REVISION'). [Retry Hint: omo_boulder({ action: 'momus_verdict', verdict: 'APPROVED', notes: 'Concise Momus findings' })]",
                 },
               ],
             };
@@ -173,7 +173,7 @@ export function registerOmoTools(pi: ExtensionAPI, state: OmoRuntimeState): void
               content: [
                 {
                   type: "text",
-                  text: "Error: 'check' requires both numeric 'step' and verification 'evidence'.",
+                  text: "Error: 'check' requires both numeric 'step' and verification 'evidence'. [Retry Hint: omo_boulder({ action: 'check', step: 1, evidence: 'bun test passed (16 pass, 0 fail)' })]",
                 },
               ],
             };
@@ -187,7 +187,7 @@ export function registerOmoTools(pi: ExtensionAPI, state: OmoRuntimeState): void
             content: [
               {
                 type: "text",
-                text: `Step ${params.step} checked off (${res.parsed.completedSteps}/${res.parsed.totalSteps} done, ${remaining} remaining): ${res.stepText}`,
+                text: `Step ${params.step} checked off (${res.parsed.completedSteps}/${res.parsed.totalSteps} done, ${remaining} remaining): ${res.stepText}\nEvidence saved: ${res.evidencePath}`,
               },
             ],
           };
@@ -280,7 +280,7 @@ export function registerOmoTools(pi: ExtensionAPI, state: OmoRuntimeState): void
             content: [
               {
                 type: "text",
-                text: "Error: 'append' requires both 'category' and 'entry'.",
+                text: "Error: 'append' requires both 'category' and 'entry'. [Retry Hint: omo_notepad({ action: 'append', category: 'learnings', entry: 'Observed finding or test result' })]",
               },
             ],
           };

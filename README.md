@@ -10,17 +10,17 @@ Harici npm bağımlılığı yoktur, **air-gapped** ortamlarda çalışır ve Op
 
 ```text
 Kullanıcı Komutu
- ├── /plan <konu>  ──▶ Prometheus (Salt-okunur)
- │                        ├─ explore / librarian / metis (keşif & risk analizi)
- │                        ├─ Mimari mülakat ("grill mode")
+ ├── /plan <konu>  ──▶ Prometheus (Salt-okunur, alt ajanlara <planning-context source="prometheus-read-only"> enjekte eder)
+ │                        ├─ explore / librarian / metis (satır-içi ön boşluk ve risk analizi)
+ │                        ├─ Mimari mülakat ("grill mode", yalnızca belirsiz kararlar varsa)
  │                        ├─ omo_boulder(init) ──▶ .sisyphus/plans/<slug>.md
- │                        └─ momus audit ──▶ VERDICT: APPROVED / NEEDS_REVISION
+ │                        └─ momus (satır-içi) ──▶ VERDICT otomatik .sisyphus/boulder.json'a işlenir
  │
  ├── /start-work   ──▶ Atlas (Boulder İcra Şefi)
  │                        ├─ Dalga/adım planı + .sisyphus/notepads/<slug>/ bilgisi
- │                        ├─ task() ile alt ajana delege eder (sınırlı bağlam)
+ │                        ├─ task() ile alt ajana delege eder (kategori kısaltma düzeltmeli)
  │                        ├─ Bağımsız doğrulama + omo_notepad(append)
- │                        ├─ omo_boulder(check, evidence) ──▶ - [x]
+ │                        ├─ omo_boulder(check, evidence) ──▶ - [x] + .sisyphus/evidence/<slug>/step-<n>.txt
  │                        └─ agent_end otomatik devam (kalan adım > 0 ise)
  │
  └── /ulw <görev>  ──▶ Sisyphus + Ultrawork (Hızlı Otonom Mod)
@@ -150,7 +150,9 @@ git push origin main v0.1.1
 ## Araçlar ve Koruma Katmanları (Hooks)
 
 - **Özel Araçlar (`loadMode: "essential"`, `strict: false`):** `omo_boulder`, `omo_notepad`, `omo_status`
-- **Prometheus Salt-Okunur Koruması:** Planlama modundayken `bash`, `edit`, `patch`, `hashline_edit`, `.sisyphus/` dışı `write` ve mutasyon yapan alt ajanların (`sisyphus-junior`, `hephaestus`, `omo-*`) başlatılmasını engeller.
+- **Prometheus Salt-Okunur Koruması & Enjeksiyonu:** Planlama modundayken `bash`, `edit`, `patch`, `hashline_edit`, `.sisyphus/` dışı `write` ve mutasyon yapan alt ajanların (`sisyphus-junior`, `hephaestus`, `omo-*` veya `quick`/`deep` kısaltmaları) başlatılmasını engeller; izin verilen salt-okunur alt ajanlara (`metis`, `momus`, `explore`, `librarian`, `oracle`) otomatik `<planning-context source="prometheus-read-only">` enjekte eder.
+- **Satır-İçi `metis` / `momus` ve Otomatik Verdict & Kanıt Kaydı:** `metis` ve `momus` `blocking: true` ile satır içi çalışır; Momus `VERDICT` kararı otomatik olarak `.sisyphus/boulder.json` dosyasına kaydedilir, `omo_boulder(check)` adım kanıtlarını `.sisyphus/evidence/<slug>/step-<n>.txt` altına yazar.
+- **Kategori Kısaltma Düzeltme & Retry Rehberi:** `category: "quick"` veya `agent: "quick"` gibi kısaltmaları otomatik `omo-quick` vb. ajanlara çevirir; hatalı `task` çağrılarında `[TASK CALL FAILED — IMMEDIATE RETRY GUIDE]` ipucu döner.
 - **Notepad Append-Only Koruması:** `.sisyphus/notepads/` altındaki dosyalara ham `write`/`edit` yapılmasını engelleyip `omo_notepad` kullanmaya zorlar.
 - **Loop Babysitter:** Arka arkaya 3 kez aynı başarısız araç çağrısında uyarı verir, 4. tekrarda çağrıyı durdurup kök-neden analizi (`oracle`) ister.
 - **Otomatik Devam & Tıkanma Freni (`agent_end`):** Atlas veya Ultrawork modunda kalan `- [ ]` adımı varsa otomatik devam eder; 3 tur boyunca hiç adım ilerlemezse GPU döngüsünü durdurup kullanıcıyı uyarır.

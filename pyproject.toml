@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "oh-my-omp"
-version = "0.1.1"
+version = "0.1.2"
 description = "Classic Oh My OpenAgent (Sisyphus, Prometheus, Atlas, Hephaestus + specialist roster & categories) orchestration harness for Oh My Pi (omp), optimized for vLLM and llama.cpp."
 readme = "README.md"
 requires-python = ">=3.9"

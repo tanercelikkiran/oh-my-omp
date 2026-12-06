@@ -2,7 +2,8 @@ import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { registerOmoHooks } from "../src/hooks.ts";
+import { loadBoulderState, writeBoulderPlan } from "../src/boulder.ts";
+import { PROMETHEUS_READONLY_CONTEXT, registerOmoHooks } from "../src/hooks.ts";
 import type { ExtensionAPI, ExtensionContext, OmoRuntimeState } from "../src/omp-types.ts";
 import { PROMETHEUS_ALLOWED_TOOL_NAMES } from "../src/ui-commands.ts";
 
@@ -109,8 +110,23 @@ function createHarness(entries: unknown[] = [], stateOverrides?: Partial<OmoRunt
     return last;
   }
 
-  return { state, emit, appendedEntries, setModelCalls, setThinkingCalls, statusUpdates };
+  return { cwd, state, emit, appendedEntries, setModelCalls, setThinkingCalls, statusUpdates };
 }
+
+const HOOK_SAMPLE_PLAN = `# Hook Test Plan
+
+## Context
+Verify Momus verdict persistence and context prefixing.
+
+## Guardrails
+Do not touch SPEC.md.
+
+## Steps
+- [ ] Implement src/demo.ts [category: quick]
+
+## Verification
+- Run bun test
+`;
 
 afterEach(() => {
   delete process.env.PI_CODING_AGENT_DIR;
@@ -199,5 +215,125 @@ describe("hooks subagent isolation, state restore, and loop babysitter", () => {
     expect(PROMETHEUS_ALLOWED_TOOL_NAMES.has("bash")).toBe(false);
     expect(PROMETHEUS_ALLOWED_TOOL_NAMES.has("edit")).toBe(false);
     expect(PROMETHEUS_ALLOWED_TOOL_NAMES.has("write")).toBe(false);
+  });
+
+  it("injects <planning-context source=\"prometheus-read-only\"> cleanly and idempotently on Prometheus task calls", async () => {
+    const { cwd, emit } = createHarness([], { activeRole: "prometheus" });
+    writeBoulderPlan(cwd, "hook-test", HOOK_SAMPLE_PLAN);
+
+    const flatRes = (await emit("tool_call", {
+      toolName: "task",
+      input: { agent: "momus", task: "Audit .sisyphus/plans/hook-test.md" },
+    })) as { input?: { task: string } } | undefined;
+
+    expect(flatRes?.input?.task).toContain(PROMETHEUS_READONLY_CONTEXT);
+    expect(flatRes?.input?.task).toContain("[OMO BOULDER CONTEXT]");
+
+    // Idempotent if called again with already-injected prompt
+    const secondRes = (await emit("tool_call", {
+      toolName: "task",
+      input: { agent: "momus", task: flatRes!.input!.task },
+    })) as { input?: { task: string } } | undefined;
+    expect(secondRes?.input).toBeUndefined();
+
+    // Batch tasks[] support
+    const batchRes = (await emit("tool_call", {
+      toolName: "task",
+      input: {
+        context: "Plan context",
+        tasks: [{ agent: "metis", task: "Inspect SPEC.md" }],
+      },
+    })) as { input?: { tasks: Array<{ task: string }> } } | undefined;
+    expect(batchRes?.input?.tasks[0]?.task).toContain('<planning-context source="prometheus-read-only">');
+    expect(batchRes?.input?.tasks[0]?.task).toContain("[OMO BOULDER CONTEXT]");
+  });
+
+  it("normalizes category shorthands for Atlas/Sisyphus and blocks mutating category shorthands for Prometheus", async () => {
+    const atlas = createHarness([], { activeRole: "atlas" });
+    const healed = (await atlas.emit("tool_call", {
+      toolName: "task",
+      input: { category: "quick", prompt: "Fix src/cli.ts formatting" },
+    })) as { input?: Record<string, unknown> } | undefined;
+
+    expect(healed?.input?.agent).toBe("omo-quick");
+    expect(healed?.input?.task).toBe("Fix src/cli.ts formatting");
+    expect(healed?.input?.category).toBeUndefined();
+    expect(healed?.input?.prompt).toBeUndefined();
+
+    const prometheus = createHarness([], { activeRole: "prometheus" });
+    const blocked = (await prometheus.emit("tool_call", {
+      toolName: "task",
+      input: { agent: "quick", task: "Edit src/cli.ts" },
+    })) as { block?: boolean; reason?: string } | undefined;
+
+    expect(blocked?.block).toBe(true);
+    expect(blocked?.reason).toContain("RETRY WITH READ-ONLY AGENT");
+  });
+
+  it("auto-records Momus verdicts from task and wait tool_results", async () => {
+    const h1 = createHarness([], { activeRole: "prometheus" });
+    writeBoulderPlan(h1.cwd, "hook-auto-task", HOOK_SAMPLE_PLAN);
+
+    const taskResult = (await h1.emit("tool_result", {
+      toolName: "task",
+      isError: false,
+      details: {
+        results: [{ agent: "momus", output: "Everything verified.\nVERDICT: APPROVED" }],
+      },
+      content: [],
+    })) as { additionalContext?: string } | undefined;
+
+    expect(loadBoulderState(h1.cwd)?.momusVerdict).toBe("APPROVED");
+    expect(taskResult?.additionalContext).toContain("[OmO Auto-Recorded Momus Verdict]");
+
+    const h2 = createHarness([], { activeRole: "prometheus" });
+    writeBoulderPlan(h2.cwd, "hook-auto-wait", HOOK_SAMPLE_PLAN);
+
+    const waitResult = (await h2.emit("tool_result", {
+      toolName: "wait",
+      isError: false,
+      content: [
+        {
+          type: "text",
+          text: '<task-result id="Job1" agent="momus" status="completed">\n<output>\nVERDICT: NEEDS_REVISION\n1. Fix verification command.\n</output>\n</task-result>',
+        },
+      ],
+    })) as { additionalContext?: string } | undefined;
+
+    expect(loadBoulderState(h2.cwd)?.momusVerdict).toBe("NEEDS_REVISION");
+    expect(waitResult?.additionalContext).toContain("NEEDS_REVISION");
+  });
+
+  it("returns structured retry guide when a task call fails with isError=true", async () => {
+    const { emit } = createHarness([], { activeRole: "atlas" });
+    const res = (await emit("tool_result", {
+      toolName: "task",
+      isError: true,
+      content: [{ type: "text", text: "Invalid task parameters" }],
+    })) as { additionalContext?: string } | undefined;
+
+    expect(res?.additionalContext).toContain("[TASK CALL FAILED — IMMEDIATE RETRY GUIDE]");
+  });
+
+  it("propagates valid top-level agent into tasks[] items missing agent or set to 'task'", async () => {
+    const { cwd, emit } = createHarness([], { activeRole: "prometheus" });
+    writeBoulderPlan(cwd, "prop-test", HOOK_SAMPLE_PLAN);
+
+    const res = (await emit("tool_call", {
+      toolName: "task",
+      input: {
+        agent: "momus",
+        context: "Audit",
+        tasks: [{ agent: "task", task: "Review plan" }],
+      },
+    })) as
+      | { block?: boolean; input?: Record<string, unknown> }
+      | undefined;
+
+    expect(res?.block).not.toBe(true);
+    expect(res?.input?.agent).toBeUndefined();
+    const tasks = res?.input?.tasks as Array<{ agent: string; task: string }>;
+    expect(tasks[0]?.agent).toBe("momus");
+    expect(tasks[0]?.task).toContain('<planning-context source="prometheus-read-only">');
   });
 });

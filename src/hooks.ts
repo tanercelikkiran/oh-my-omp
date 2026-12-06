@@ -1,8 +1,10 @@
 import * as path from "node:path";
 import {
   loadBoulderState,
+  parseMomusVerdictFromText,
   readActiveBoulderSnapshot,
   saveBoulderState,
+  setMomusVerdict,
   validatePlanMarkdown,
 } from "./boulder.ts";
 import {
@@ -41,9 +43,37 @@ const PROMETHEUS_BLOCKED_SUBAGENTS = new Set([
   "omo-writing",
   "omo-unspecified-low",
   "omo-unspecified-high",
+  "quick",
+  "deep",
+  "ultrabrain",
+  "visual-engineering",
+  "visual",
+  "writing",
+  "unspecified-low",
+  "unspecified-high",
   "task",
   "sonic",
 ]);
+
+export const PROMETHEUS_READONLY_CONTEXT = `<planning-context source="prometheus-read-only">
+You are spawned inside a strictly READ-ONLY Prometheus planning session.
+- Do NOT create, edit, delete, or format any repository files.
+- Do NOT execute mutating shell or git commands.
+- Verify every referenced file path, export, and symbol against the real codebase before reporting.
+</planning-context>`;
+
+const CATEGORY_AGENT_ALIASES: Record<string, string> = {
+  quick: "omo-quick",
+  deep: "omo-deep",
+  ultrabrain: "omo-deep",
+  "visual-engineering": "omo-visual-engineering",
+  visual: "omo-visual-engineering",
+  writing: "omo-writing",
+  "unspecified-low": "omo-unspecified-low",
+  "unspecified-high": "omo-unspecified-high",
+};
+
+const MOMUS_TASK_RESULT_REGEX = /<task-result\b[^>]*\bagent="momus"[^>]*>([\s\S]*?)<\/task-result>/gi;
 
 function normalizePathSlashes(raw: unknown): string {
   return typeof raw === "string" ? raw.replace(/\\/g, "/") : "";
@@ -97,13 +127,10 @@ function buildSubagentWisdomPrefix(cwd: string): string | undefined {
   return lines.join("\n");
 }
 
-function extractMessageText(message: unknown): string {
-  if (!message || typeof message !== "object") return "";
-  const msg = message as { role?: string; content?: unknown };
-  if (msg.role && msg.role !== "assistant") return "";
-  if (typeof msg.content === "string") return msg.content;
-  if (Array.isArray(msg.content)) {
-    return msg.content
+function extractContentPartsText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
       .map((part) => {
         if (typeof part === "string") return part;
         if (part && typeof part === "object" && "text" in part) {
@@ -118,6 +145,153 @@ function extractMessageText(message: unknown): string {
   return "";
 }
 
+function extractMessageText(message: unknown, assistantOnly = true): string {
+  if (!message || typeof message !== "object") return "";
+  const msg = message as { role?: string; content?: unknown };
+  if (assistantOnly && msg.role && msg.role !== "assistant") return "";
+  return extractContentPartsText(msg.content);
+}
+
+function normalizeTaskEntry(entry: Record<string, unknown>): boolean {
+  let changed = false;
+
+  if (!entry.agent) {
+    const fallback =
+      typeof entry.category === "string"
+        ? entry.category
+        : typeof entry.subagent_type === "string"
+          ? entry.subagent_type
+          : undefined;
+    if (fallback && fallback.trim()) {
+      entry.agent = fallback.trim();
+      delete entry.category;
+      delete entry.subagent_type;
+      changed = true;
+    }
+  }
+
+  if (typeof entry.agent === "string") {
+    const alias = CATEGORY_AGENT_ALIASES[entry.agent.trim().toLowerCase()];
+    if (alias && alias !== entry.agent) {
+      entry.agent = alias;
+      changed = true;
+    }
+  }
+
+  if (entry.task === undefined && !Array.isArray(entry.steps) && typeof entry.prompt === "string") {
+    entry.task = entry.prompt;
+    delete entry.prompt;
+    changed = true;
+  }
+
+  return changed;
+}
+
+function prependTaskPrefixes(
+  entry: Record<string, unknown>,
+  injectPlanning: boolean,
+  wisdomPrefix: string | undefined,
+): boolean {
+  const applyToText = (raw: string): { next: string; updated: boolean } => {
+    const prefixes: string[] = [];
+    if (injectPlanning && !raw.includes("<planning-context")) {
+      prefixes.push(PROMETHEUS_READONLY_CONTEXT);
+    }
+    if (wisdomPrefix && !raw.includes("[OMO BOULDER CONTEXT]")) {
+      prefixes.push(wisdomPrefix);
+    }
+    if (prefixes.length === 0) return { next: raw, updated: false };
+    return { next: `${prefixes.join("\n\n")}\n\n${raw}`, updated: true };
+  };
+
+  if (typeof entry.task === "string") {
+    const { next, updated } = applyToText(entry.task);
+    if (updated) {
+      entry.task = next;
+      return true;
+    }
+  } else if (Array.isArray(entry.steps) && entry.steps.length > 0 && typeof entry.steps[0] === "string") {
+    const { next, updated } = applyToText(entry.steps[0]);
+    if (updated) {
+      const nextSteps = [...entry.steps];
+      nextSteps[0] = next;
+      entry.steps = nextSteps;
+      return true;
+    }
+  }
+  return false;
+}
+
+function extractMomusTaskResultTags(text: string): string[] {
+  if (!text) return [];
+  const outputs: string[] = [];
+  MOMUS_TASK_RESULT_REGEX.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = MOMUS_TASK_RESULT_REGEX.exec(text)) !== null) {
+    if (match[1]) {
+      const innerMatch = /<output>([\s\S]*?)<\/output>/i.exec(match[1]);
+      const extracted = (innerMatch ? innerMatch[1] : match[1]).trim();
+      if (extracted) {
+        outputs.push(extracted);
+      }
+    }
+  }
+  return outputs;
+}
+
+function extractMomusOutputs(event: {
+  toolName: string;
+  content?: unknown;
+  details?: unknown;
+}): string[] {
+  const toolLower = event.toolName.toLowerCase();
+  const outputs: string[] = [];
+
+  if (toolLower === "task" && event.details && typeof event.details === "object") {
+    const results = (event.details as { results?: Array<{ agent?: unknown; output?: unknown }> }).results;
+    if (Array.isArray(results)) {
+      for (const res of results) {
+        if (String(res?.agent ?? "").toLowerCase() === "momus" && typeof res?.output === "string") {
+          outputs.push(res.output);
+        }
+      }
+    }
+  }
+
+  if (toolLower === "task" || toolLower === "wait" || toolLower === "read") {
+    const contentText = extractContentPartsText(event.content);
+    outputs.push(...extractMomusTaskResultTags(contentText));
+  }
+
+  return outputs;
+}
+
+function tryAutoRecordMomus(
+  cwd: string,
+  outputs: readonly string[],
+): { verdict: "APPROVED" | "NEEDS_REVISION"; slug: string } | undefined {
+  if (outputs.length === 0) return undefined;
+  const current = loadBoulderState(cwd);
+  if (!current) return undefined;
+
+  let latest: { verdict: "APPROVED" | "NEEDS_REVISION"; notes: string } | undefined;
+  for (const out of outputs) {
+    const parsed = parseMomusVerdictFromText(out);
+    if (parsed) {
+      latest = parsed;
+    }
+  }
+  if (!latest || current.momusVerdict === latest.verdict) {
+    return undefined;
+  }
+
+  setMomusVerdict(cwd, latest.verdict, latest.notes, { autoCaptured: true });
+  return {
+    verdict: latest.verdict,
+    slug: current.activePlanSlug,
+  };
+}
+
 function resetTransientLoopState(state: OmoRuntimeState): void {
   state.continuationCount = 0;
   state.stalledTurns = 0;
@@ -128,8 +302,11 @@ function resetTransientLoopState(state: OmoRuntimeState): void {
 
 /** Detect whether the current session was spawned as an `omp` subagent rather than a top-level user session. */
 export function isSubagentSession(
-  ctx: Pick<ExtensionContext, "sessionManager"> | { sessionManager?: { getEntries?: () => unknown[] } },
+  ctx: Pick<ExtensionContext, "sessionManager"> | { sessionManager?: { getEntries?: () => unknown[] }; agent?: { kind?: string } },
 ): boolean {
+  if ((ctx as { agent?: { kind?: string } }).agent?.kind === "sub") {
+    return true;
+  }
   try {
     const entries = ctx.sessionManager?.getEntries?.();
     if (!Array.isArray(entries)) return false;
@@ -364,33 +541,89 @@ export function registerOmoHooks(pi: ExtensionAPI, state: OmoRuntimeState): void
       }
     }
 
-    // 5. Subagent boulder wisdom injection on 'task' calls
-    if (toolName === "task") {
-      const wisdomPrefix = buildSubagentWisdomPrefix(ctx.cwd);
-      if (wisdomPrefix) {
-        const nextInput: Record<string, unknown> = { ...input };
-        let modified = false;
+    // 5. Task alias healing, Prometheus planning-context & boulder wisdom injection
+    if (toolName === "task" && state.activeRole !== "off") {
+      const nextInput: Record<string, unknown> = { ...input };
+      let modified = normalizeTaskEntry(nextInput);
 
-        if (typeof nextInput.task === "string" && !nextInput.task.includes("[OMO BOULDER CONTEXT]")) {
-          nextInput.task = `${wisdomPrefix}\n\n${nextInput.task}`;
+      if (Array.isArray(nextInput.tasks)) {
+        const topAgent =
+          typeof nextInput.agent === "string" ? nextInput.agent.trim() : "";
+        const propagateTopAgent =
+          topAgent.length > 0 && topAgent.toLowerCase() !== "task" ? topAgent : undefined;
+
+        nextInput.tasks = nextInput.tasks.map((item) => {
+          if (item && typeof item === "object") {
+            const clone = { ...(item as Record<string, unknown>) };
+            if (propagateTopAgent) {
+              const curAgent = typeof clone.agent === "string" ? clone.agent.trim().toLowerCase() : "";
+              if (!curAgent || curAgent === "task") {
+                clone.agent = propagateTopAgent;
+                modified = true;
+              }
+            }
+            if (normalizeTaskEntry(clone)) {
+              modified = true;
+            }
+            return clone;
+          }
+          return item;
+        });
+
+        if (propagateTopAgent) {
+          delete nextInput.agent;
+          modified = true;
+        }
+      }
+
+      if (state.activeRole === "prometheus") {
+        const candidateAgents: string[] = [];
+        if (typeof nextInput.agent === "string" && nextInput.agent.trim()) {
+          candidateAgents.push(nextInput.agent.trim());
+        }
+        if (Array.isArray(nextInput.tasks)) {
+          for (const item of nextInput.tasks) {
+            if (item && typeof item === "object") {
+              const a = (item as Record<string, unknown>).agent;
+              if (typeof a === "string" && a.trim()) {
+                candidateAgents.push(a.trim());
+              }
+            }
+          }
+        }
+        const blockedAgent = candidateAgents.find((a) =>
+          PROMETHEUS_BLOCKED_SUBAGENTS.has(a.toLowerCase()),
+        );
+        if (blockedAgent) {
+          return {
+            block: true,
+            reason: `[TASK CALL BLOCKED — RETRY WITH READ-ONLY AGENT] Prometheus (read-only planner) cannot spawn mutating worker '${blockedAgent}'. Allowed planning agents: explore, librarian, metis, momus, oracle.`,
+          };
+        }
+      }
+
+      const injectPlanning = state.activeRole === "prometheus";
+      const wisdomPrefix = buildSubagentWisdomPrefix(ctx.cwd);
+      if (injectPlanning || wisdomPrefix) {
+        if (prependTaskPrefixes(nextInput, injectPlanning, wisdomPrefix)) {
           modified = true;
         }
         if (Array.isArray(nextInput.tasks)) {
           nextInput.tasks = nextInput.tasks.map((item) => {
-            if (item && typeof item === "object" && "task" in item) {
-              const tObj = item as Record<string, unknown>;
-              if (typeof tObj.task === "string" && !tObj.task.includes("[OMO BOULDER CONTEXT]")) {
+            if (item && typeof item === "object") {
+              const clone = { ...(item as Record<string, unknown>) };
+              if (prependTaskPrefixes(clone, injectPlanning, wisdomPrefix)) {
                 modified = true;
-                return { ...tObj, task: `${wisdomPrefix}\n\n${tObj.task}` };
               }
+              return clone;
             }
             return item;
           });
         }
+      }
 
-        if (modified) {
-          return { input: nextInput, additionalContext };
-        }
+      if (modified) {
+        return { input: nextInput, additionalContext };
       }
     }
 
@@ -398,10 +631,38 @@ export function registerOmoHooks(pi: ExtensionAPI, state: OmoRuntimeState): void
   });
 
   pi.on("tool_result", async (event, ctx) => {
+    if (isSubagentSession(ctx)) {
+      return undefined;
+    }
+
     state.lastToolErrored = event.isError;
     if (event.toolName === "omo_boulder") {
       refreshStatusBar(ctx, state);
     }
+
+    if (event.isError && state.activeRole !== "off" && event.toolName.toLowerCase() === "task") {
+      return {
+        additionalContext:
+          "[TASK CALL FAILED — IMMEDIATE RETRY GUIDE] Valid omp task shapes: (1) Batch: task({ context: '# Goal ...', tasks: [{ agent: 'explore', task: '# Target ...\\n# Acceptance ...', solutionSpace: 'bounded' }] }) or (2) Flat: task({ agent: 'explore', task: '...', solutionSpace: 'bounded' }). Valid OmO agents: explore, librarian, oracle, metis, momus, hephaestus, sisyphus-junior, omo-quick, omo-deep, omo-visual-engineering, omo-writing, omo-unspecified-low, omo-unspecified-high. Fix the invalid parameter(s) and retry once.",
+      };
+    }
+
+    if (!event.isError && state.activeRole !== "off") {
+      const momusOutputs = extractMomusOutputs(event);
+      const recorded = tryAutoRecordMomus(ctx.cwd, momusOutputs);
+      if (recorded) {
+        refreshStatusBar(ctx, state);
+        if (recorded.verdict === "APPROVED") {
+          return {
+            additionalContext: `[OmO Auto-Recorded Momus Verdict] Momus verdict APPROVED has been persisted to .sisyphus/boulder.json for '${recorded.slug}'. Summarize the approved plan and instruct the user to run /start-work (or call omo_boulder(action='momus_verdict') only if you want to attach custom summary notes).`,
+          };
+        }
+        return {
+          additionalContext: `[OmO Auto-Recorded Momus Verdict] Momus verdict NEEDS_REVISION has been persisted to .sisyphus/boulder.json for '${recorded.slug}'. Fix every defect Momus listed via omo_boulder(action='init') and re-run task({ context: '...', tasks: [{ agent: 'momus', task: '...', solutionSpace: 'bounded' }] }).`,
+        };
+      }
+    }
+
     return undefined;
   });
 
@@ -410,13 +671,25 @@ export function registerOmoHooks(pi: ExtensionAPI, state: OmoRuntimeState): void
       return;
     }
 
-    if (state.activeRole === "prometheus" || state.activeRole === "off") {
+    if (state.activeRole === "prometheus") {
+      const combined = (event.messages ?? [])
+        .map((m) => extractMessageText(m, false))
+        .filter(Boolean)
+        .join("\n");
+      const recorded = tryAutoRecordMomus(ctx.cwd, extractMomusTaskResultTags(combined));
+      if (recorded) {
+        refreshStatusBar(ctx, state);
+      }
+      return;
+    }
+
+    if (state.activeRole === "off") {
       return;
     }
 
     const lastAssistant = [...(event.messages ?? [])]
       .reverse()
-      .map(extractMessageText)
+      .map((m) => extractMessageText(m, true))
       .find((t) => t.trim().length > 0);
 
     if (lastAssistant && lastAssistant.includes("[OMO_BLOCKED]")) {

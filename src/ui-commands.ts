@@ -757,7 +757,7 @@ export function registerOmoCommands(pi: ExtensionAPI, state: OmoRuntimeState): v
     const topic = args.trim();
     if (topic) {
       await pi.sendUserMessage(
-        `[Prometheus Planning Mode] Analyze the codebase first, conduct a concise architectural interview for unresolved decisions, draft a structured boulder plan via omo_boulder(action='init'), and audit it with Momus for: ${topic}`,
+        `[Prometheus Planning Mode] Inspect the codebase, run a fast 'metis' gap check via task for multi-file scope, ask concise interview questions ONLY if critical decisions remain genuinely ambiguous, draft a structured boulder plan via omo_boulder(action='init'), and audit it with 'momus' for: ${topic}`,
         { deliverAs: "followUp" },
       );
     }

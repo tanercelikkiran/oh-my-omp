@@ -25,6 +25,41 @@ export function getBoulderFilePath(cwd: string): string {
   return path.join(getSisyphusDir(cwd), "boulder.json");
 }
 
+export function getEvidenceDir(cwd: string, slug: string): string {
+  return path.join(getSisyphusDir(cwd), "evidence", normalizeSlug(slug));
+}
+
+export function getStepEvidenceFilePath(cwd: string, slug: string, stepIndex: number): string {
+  return path.join(getEvidenceDir(cwd, slug), `step-${stepIndex}.txt`);
+}
+
+export function writeStepEvidence(
+  cwd: string,
+  slug: string,
+  stepIndex: number,
+  stepText: string,
+  evidenceNote: string,
+  authorRole: string,
+): string {
+  const dir = getEvidenceDir(cwd, slug);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  const filePath = getStepEvidenceFilePath(cwd, slug, stepIndex);
+  const content = [
+    `Timestamp: ${new Date().toISOString()}`,
+    `Plan: ${normalizeSlug(slug)}`,
+    `Step: ${stepIndex}`,
+    `Role: ${authorRole}`,
+    `Task: ${stepText.trim()}`,
+    `Observed Evidence:`,
+    evidenceNote.trim(),
+    "",
+  ].join("\n");
+  fs.writeFileSync(filePath, content, "utf8");
+  return filePath;
+}
+
 export function loadBoulderState(cwd: string): BoulderState | undefined {
   const filePath = getBoulderFilePath(cwd);
   if (!fs.existsSync(filePath)) return undefined;
@@ -227,15 +262,61 @@ export function writeBoulderPlan(
   return { slug, planPath: absPlanPath, validation, state };
 }
 
+export function parseMomusVerdictFromText(
+  text: string,
+): { verdict: "APPROVED" | "NEEDS_REVISION"; notes: string } | undefined {
+  if (!text || typeof text !== "string") return undefined;
+  const cleaned = text.replace(/<\/?(?:output|task-result)\b[^>]*>/gi, "").trim();
+  if (!cleaned) return undefined;
+
+  const regex = /\bVERDICT\s*:\s*\*{0,2}(APPROVED|NEEDS[_\s-]REVISION|OKAY|REJECT(?:ED)?)\*{0,2}/gi;
+  let lastMatch: RegExpExecArray | null = null;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(cleaned)) !== null) {
+    lastMatch = match;
+  }
+  if (!lastMatch) return undefined;
+
+  const rawToken = lastMatch[1].toUpperCase();
+  const verdict: "APPROVED" | "NEEDS_REVISION" =
+    rawToken === "APPROVED" || rawToken === "OKAY" ? "APPROVED" : "NEEDS_REVISION";
+
+  const tailFromMatch = cleaned.slice(lastMatch.index).trim();
+  const afterHeader = tailFromMatch.slice(lastMatch[0].length).trim();
+  const excerpt = afterHeader.length > 0 ? tailFromMatch.slice(0, 700) : cleaned.slice(-500);
+
+  return {
+    verdict,
+    notes: `[Auto-captured from Momus] ${excerpt}`.trim(),
+  };
+}
+
 export function setMomusVerdict(
   cwd: string,
   verdict: MomusVerdict,
   notes: string,
+  options?: { autoCaptured?: boolean },
 ): BoulderState {
   const state = loadBoulderState(cwd);
   if (!state) {
     throw new Error("Aktif bir boulder planı bulunamadı. Önce `omo_boulder(action='init')` çalıştırın.");
   }
+
+  if (state.momusVerdict === verdict) {
+    if (options?.autoCaptured) {
+      return state;
+    }
+    if (state.momusNotes?.startsWith("[Auto-captured from Momus]")) {
+      const updated: BoulderState = {
+        ...state,
+        momusNotes: notes.trim() || state.momusNotes,
+        updatedAt: new Date().toISOString(),
+      };
+      saveBoulderState(cwd, updated);
+      return updated;
+    }
+  }
+
   const next: BoulderState = {
     ...state,
     momusVerdict: verdict,
@@ -259,7 +340,7 @@ export function checkPlanStep(
   stepIndex: number,
   evidenceNote: string,
   authorRole = "atlas",
-): { parsed: ParsedPlan; state: BoulderState; stepText: string } {
+): { parsed: ParsedPlan; state: BoulderState; stepText: string; evidencePath: string } {
   if (!evidenceNote || evidenceNote.trim().length < 5) {
     throw new Error(
       "Adımı tamamlamadan önce doğrulama kanıtı (çalıştırılan komut, test veya dosya doğrulaması) belirtmelisiniz.",
@@ -291,6 +372,15 @@ export function checkPlanStep(
   const nextRaw = lines.join(eol);
   fs.writeFileSync(absPath, nextRaw, "utf8");
 
+  const evidencePath = writeStepEvidence(
+    cwd,
+    state.activePlanSlug,
+    stepIndex,
+    target.text,
+    evidenceNote,
+    authorRole,
+  );
+
   appendNotepad(
     cwd,
     state.activePlanSlug,
@@ -312,6 +402,7 @@ export function checkPlanStep(
     parsed: parsedAfter,
     state: nextState,
     stepText: target.text,
+    evidencePath,
   };
 }
 
