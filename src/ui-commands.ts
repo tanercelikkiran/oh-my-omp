@@ -520,6 +520,7 @@ async function handleStartWork(
   state.continuationCount = 0;
   state.stalledTurns = 0;
   state.lastCompletedSteps = chosenPlan.completedSteps;
+  state.lastUserPrompt = chosenPlan.slug;
 
   await switchPrimaryRole(pi, ctx, state, "atlas", { enableUltrawork: true });
 
@@ -756,8 +757,9 @@ export function registerOmoCommands(pi: ExtensionAPI, state: OmoRuntimeState): v
     await switchPrimaryRole(pi, ctx, state, "prometheus", { enableUltrawork: false });
     const topic = args.trim();
     if (topic) {
+      state.lastUserPrompt = topic;
       await pi.sendUserMessage(
-        `[Prometheus Planning Mode] Inspect the codebase, run a fast 'metis' gap check via task for multi-file scope, ask concise interview questions ONLY if critical decisions remain genuinely ambiguous, draft a structured boulder plan via omo_boulder(action='init'), and audit it with 'momus' for: ${topic}`,
+        `[Prometheus Planning Mode] Inspect the codebase, run a fast 'metis' gap check via task for multi-file scope, ask concise interview questions ONLY if critical decisions remain genuinely ambiguous, draft a structured boulder plan via omo_boulder(action='init', overwrite=true if replacing an unfinished plan), and audit it with 'momus' for: ${topic}`,
         { deliverAs: "followUp" },
       );
     }
@@ -790,6 +792,7 @@ export function registerOmoCommands(pi: ExtensionAPI, state: OmoRuntimeState): v
     await switchPrimaryRole(pi, ctx, state, "sisyphus", { enableUltrawork: true });
     const task = args.trim();
     if (task) {
+      state.lastUserPrompt = task;
       await pi.sendUserMessage(task, { deliverAs: "followUp" });
     }
   };
@@ -809,6 +812,7 @@ export function registerOmoCommands(pi: ExtensionAPI, state: OmoRuntimeState): v
         await switchPrimaryRole(pi, ctx, state, directRole);
         const prompt = args.trim();
         if (prompt) {
+          state.lastUserPrompt = prompt;
           await pi.sendUserMessage(prompt, { deliverAs: "followUp" });
         }
       },

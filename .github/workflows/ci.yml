@@ -36,7 +36,7 @@ jobs:
           const tools = [], hooks = [], commands = [];
           const mk = () => { const s = { optional: () => s, describe: () => s }; return s; };
           ompOmo({
-            zod: { object: mk, string: mk, number: mk, boolean: mk, enum: mk },
+            zod: { object: mk, string: mk, number: mk, boolean: mk, enum: mk, array: mk },
             registerTool(t) { tools.push(t.name); },
             on(ev) { hooks.push(ev); },
             registerCommand(name) { commands.push(name); },
@@ -49,7 +49,7 @@ jobs:
             appendEntry() {},
             sendUserMessage: async () => {},
           });
-          if (tools.length !== 3 || hooks.length !== 8 || commands.length !== 12) {
+          if (tools.length !== 3 || hooks.length !== 9 || commands.length !== 12) {
             throw new Error(`Unexpected counts: tools=${tools.length} hooks=${hooks.length} commands=${commands.length}`);
           }
           console.log("Runtime load check OK:", { tools, hooks, commands });

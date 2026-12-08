@@ -187,7 +187,7 @@ import ompOmo from "./dist/index.js";
 const tools = [], hooks = [], commands = [];
 const mk = () => { const s = { optional: () => s, describe: () => s }; return s; };
 ompOmo({
-  zod: { object: mk, string: mk, number: mk, boolean: mk, enum: mk },
+  zod: { object: mk, string: mk, number: mk, boolean: mk, enum: mk, array: mk },
   registerTool(t) { tools.push(t.name); },
   on(ev) { hooks.push(ev); },
   registerCommand(name) { commands.push(name); },
@@ -200,13 +200,13 @@ ompOmo({
   appendEntry() {},
   sendUserMessage: async () => {},
 });
-if (tools.length !== 3 || hooks.length !== 8 || commands.length !== 12) {
+if (tools.length !== 3 || hooks.length !== 9 || commands.length !== 12) {
   throw new Error(`Unexpected counts: tools=${tools.length} hooks=${hooks.length} commands=${commands.length}`);
 }
 '@
             $SmokeScript | & bun run -
             if ($LASTEXITCODE -eq 0) {
-                Pass "dist/index.js runtime load check passed (3 tools, 8 hooks, 12 commands)"
+                Pass "dist/index.js runtime load check passed (3 tools, 9 hooks, 12 commands)"
             } else {
                 Fail "dist/index.js runtime load check failed with exit code $LASTEXITCODE"
             }

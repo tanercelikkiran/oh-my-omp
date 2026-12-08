@@ -15,6 +15,7 @@ function createInitialState(): OmoRuntimeState {
     lastCompletedSteps: 0,
     identicalToolCallStreak: 0,
     lastToolErrored: false,
+    lastUserPrompt: "",
   };
 }
 

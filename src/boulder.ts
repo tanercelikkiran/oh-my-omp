@@ -335,17 +335,30 @@ export function setMomusVerdict(
   return next;
 }
 
-export function checkPlanStep(
+export interface CheckedStepItem {
+  index: number;
+  text: string;
+  evidencePath: string;
+}
+
+/** Atomically check off one or more verified plan steps, write evidence files, and record a single notepad entry. */
+export function checkPlanSteps(
   cwd: string,
-  stepIndex: number,
+  stepIndices: readonly number[],
   evidenceNote: string,
   authorRole = "atlas",
-): { parsed: ParsedPlan; state: BoulderState; stepText: string; evidencePath: string } {
+): { parsed: ParsedPlan; state: BoulderState; checkedSteps: CheckedStepItem[] } {
   if (!evidenceNote || evidenceNote.trim().length < 5) {
     throw new Error(
       "Adımı tamamlamadan önce doğrulama kanıtı (çalıştırılan komut, test veya dosya doğrulaması) belirtmelisiniz.",
     );
   }
+
+  const uniqueSteps = Array.from(new Set(stepIndices)).sort((a, b) => a - b);
+  if (uniqueSteps.length === 0) {
+    throw new Error("En az 1 geçerli adım numarası ('step' veya 'steps') belirtmelisiniz.");
+  }
+
   const state = loadBoulderState(cwd);
   if (!state) {
     throw new Error("Aktif boulder planı bulunamadı.");
@@ -359,35 +372,49 @@ export function checkPlanStep(
   const eol = raw.includes("\r\n") ? "\r\n" : "\n";
   const lines = raw.split(/\r?\n/);
   const parsedBefore = parsePlanMarkdown(raw);
-  const target = parsedBefore.tasks.find((t) => t.index === stepIndex);
-  if (!target) {
-    throw new Error(
-      `Geçersiz adım numarası: ${stepIndex} (toplam ${parsedBefore.totalSteps} adım var).`,
-    );
+
+  // Validate every requested step index before writing anything to disk
+  const targets = uniqueSteps.map((idx) => {
+    const found = Number.isInteger(idx)
+      ? parsedBefore.tasks.find((t) => t.index === idx)
+      : undefined;
+    if (!found) {
+      throw new Error(
+        `Geçersiz adım numarası: ${idx} (toplam ${parsedBefore.totalSteps} adım var).`,
+      );
+    }
+    return found;
+  });
+
+  for (const target of targets) {
+    const lineIdx = target.line - 1;
+    const line = lines[lineIdx] ?? "";
+    lines[lineIdx] = line.replace(/^(\s*[-*]\s+\[)[ xX](\])/, "$1x$2");
   }
 
-  const lineIdx = target.line - 1;
-  const line = lines[lineIdx] ?? "";
-  lines[lineIdx] = line.replace(/^(\s*[-*]\s+\[)[ xX](\])/, "$1x$2");
   const nextRaw = lines.join(eol);
   fs.writeFileSync(absPath, nextRaw, "utf8");
 
-  const evidencePath = writeStepEvidence(
-    cwd,
-    state.activePlanSlug,
-    stepIndex,
-    target.text,
-    evidenceNote,
-    authorRole,
-  );
+  const checkedSteps: CheckedStepItem[] = targets.map((target) => ({
+    index: target.index,
+    text: target.text,
+    evidencePath: writeStepEvidence(
+      cwd,
+      state.activePlanSlug,
+      target.index,
+      target.text,
+      evidenceNote,
+      authorRole,
+    ),
+  }));
 
-  appendNotepad(
-    cwd,
-    state.activePlanSlug,
-    "learnings",
-    `Step ${stepIndex} completed: ${target.text}\nEvidence: ${evidenceNote.trim()}`,
-    authorRole,
-  );
+  const trimmedEvidence = evidenceNote.trim();
+  const notepadBody =
+    checkedSteps.length === 1
+      ? `Step ${checkedSteps[0]!.index} completed: ${checkedSteps[0]!.text}\nEvidence: ${trimmedEvidence}`
+      : `Steps ${checkedSteps.map((s) => `#${s.index}`).join(", ")} completed:\n${checkedSteps.map((s) => `- #${s.index}: ${s.text}`).join("\n")}\nEvidence: ${trimmedEvidence}`;
+
+  appendNotepad(cwd, state.activePlanSlug, "learnings", notepadBody, authorRole);
 
   const parsedAfter = parsePlanMarkdown(nextRaw);
   const remaining = parsedAfter.totalSteps - parsedAfter.completedSteps;
@@ -401,8 +428,23 @@ export function checkPlanStep(
   return {
     parsed: parsedAfter,
     state: nextState,
-    stepText: target.text,
-    evidencePath,
+    checkedSteps,
+  };
+}
+
+export function checkPlanStep(
+  cwd: string,
+  stepIndex: number,
+  evidenceNote: string,
+  authorRole = "atlas",
+): { parsed: ParsedPlan; state: BoulderState; stepText: string; evidencePath: string } {
+  const res = checkPlanSteps(cwd, [stepIndex], evidenceNote, authorRole);
+  const first = res.checkedSteps[0]!;
+  return {
+    parsed: res.parsed,
+    state: res.state,
+    stepText: first.text,
+    evidencePath: first.evidencePath,
   };
 }
 

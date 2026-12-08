@@ -94,6 +94,9 @@ interface ToolTrace {
   resultSnippet?: string;
   blockedReason?: string;
   hasPlanningContextTag?: boolean;
+  isBoulderCheck?: boolean;
+  hasBoulderEvidence?: boolean;
+  isMultiStepCheck?: boolean;
 }
 
 interface SubagentTrace {
@@ -368,6 +371,19 @@ class E2ERunner {
     client.onEvent((event) => {
       this.lastEventAt = Date.now();
       if (event.type === "tool_execution_start") {
+        let isBoulderCheck = false;
+        let hasBoulderEvidence = false;
+        let isMultiStepCheck = false;
+        if (event.toolName === "omo_boulder" && event.args && typeof event.args === "object") {
+          const a = event.args as Record<string, unknown>;
+          const isCheck = a.action === "check";
+          const hasStepTarget =
+            typeof a.step === "number" || (Array.isArray(a.steps) && a.steps.length > 0);
+          const hasEvidence = typeof a.evidence === "string" && a.evidence.trim().length > 0;
+          isBoulderCheck = isCheck;
+          hasBoulderEvidence = isCheck && hasStepTarget && hasEvidence;
+          isMultiStepCheck = isCheck && Array.isArray(a.steps) && a.steps.length > 1;
+        }
         const trace: ToolTrace = {
           phase: this.currentPhase,
           roleAtTime: this.latestOmoStatus,
@@ -376,6 +392,9 @@ class E2ERunner {
           argsSummary: summarize(event.args, 240),
           startedAt: new Date().toISOString(),
           hasPlanningContextTag: containsPlanningContextTag(event.args),
+          isBoulderCheck,
+          hasBoulderEvidence,
+          isMultiStepCheck,
         };
         this.openToolMap.set(event.toolCallId, trace);
         this.allToolTraces.push(trace);
@@ -880,10 +899,10 @@ class E2ERunner {
               `Round ${round}: boulder=${boulder?.status ?? "none"}, momusVerdict=${boulder?.momusVerdict ?? "none"}, hasMomusSpawn=${hasMomus}`,
             );
             const nudge = !boulder
-              ? "Assumptions are fine, use sensible defaults, no more questions. Write the plan with omo_boulder(action='init'), run task({ agent: 'momus', ... }), and ensure verdict is recorded via omo_boulder(action='momus_verdict') if needed."
+              ? 'Assumptions are fine, use sensible defaults, no more questions. Write the plan with omo_boulder(action="init"), run task({ context: "Audit .sisyphus/plans/...", tasks: [{ agent: "momus", task: "...", solutionSpace: "bounded" }] }), and ensure verdict is recorded via omo_boulder(action="momus_verdict") if needed.'
               : boulder.momusVerdict === "NEEDS_REVISION"
-                ? "Revise the plan with omo_boulder(action='init') to fix every defect Momus listed, then re-run task({ agent: 'momus', ... }) to re-audit."
-                : "Run task({ agent: 'momus', ... }) if not already audited, and ensure verdict is recorded via omo_boulder(action='momus_verdict') if still PENDING.";
+                ? 'Revise the plan with omo_boulder(action="init") to fix every defect Momus listed, then re-run task({ context: "Re-audit .sisyphus/plans/...", tasks: [{ agent: "momus", task: "...", solutionSpace: "bounded" }] }) to re-audit.'
+                : 'Run task({ context: "Audit .sisyphus/plans/...", tasks: [{ agent: "momus", task: "...", solutionSpace: "bounded" }] }) if not already audited, and ensure verdict is recorded via omo_boulder(action="momus_verdict") if still PENDING.';
             turnRes = await this.runTurn(this.activeClient!, nudge, PER_PHASE_TIMEOUT_MS);
             if (turnRes.timedOut) p1Notes.push(`Round ${round} nudge timed out.`);
           }
@@ -1058,7 +1077,7 @@ class E2ERunner {
         const p3Notes: string[] = [];
         try {
           const preP3Boulder = loadBoulderState(SANDBOX_DIR);
-          const slugForStart = preP3Boulder?.activePlanSlug ?? p1Boulder?.activePlanSlug ?? "";
+          const slugForStart = p1Boulder?.activePlanSlug ?? preP3Boulder?.activePlanSlug ?? "";
           const startWorkCmd = slugForStart ? `/start-work ${slugForStart}` : "/start-work";
           let p3Turn = await this.runTurn(this.activeClient!, startWorkCmd, PER_PHASE_TIMEOUT_MS);
           if (p3Turn.timedOut) p3Notes.push("Initial /start-work turn timed out.");
@@ -1098,15 +1117,19 @@ class E2ERunner {
           });
 
           const boulderCheckCalls = this.allToolTraces.filter(
-            (t) => t.phase === "P3" && t.toolName === "omo_boulder" && t.argsSummary.includes("check"),
+            (t) => t.phase === "P3" && Boolean(t.isBoulderCheck),
           );
           const checkWithEvidence = boulderCheckCalls.filter(
-            (c) => !c.isError && c.argsSummary.includes("evidence"),
+            (c) => !c.isError && Boolean(c.hasBoulderEvidence),
+          );
+          const multiStepCount = checkWithEvidence.filter((c) => Boolean(c.isMultiStepCheck)).length;
+          p3Notes.push(
+            `Boulder check calls: ${checkWithEvidence.length}/${boulderCheckCalls.length} succeeded (${multiStepCount} multi-step wave call(s)).`,
           );
           p3Assertions.push({
             name: "omo_boulder check called with verification evidence",
             passed: checkWithEvidence.length > 0,
-            detail: `${checkWithEvidence.length}/${boulderCheckCalls.length} check calls succeeded with evidence.`,
+            detail: `${checkWithEvidence.length}/${boulderCheckCalls.length} check calls succeeded with evidence (${multiStepCount} multi-step).`,
           });
 
           const slugNow = p3Boulder?.activePlanSlug ?? slugForStart;
@@ -1302,6 +1325,50 @@ class E2ERunner {
                 ? `Status remained clean (${this.latestOmoStatus}).`
                 : `Unexpected setStatus calls: ${p5NonEmptyOmoStatus.map((s) => s.summary).join("; ")}`,
           });
+
+          const boulderFilePath = path.join(SANDBOX_DIR, ".sisyphus", "boulder.json");
+          if (fs.existsSync(boulderFilePath)) {
+            await this.activeClient!.stop();
+            this.activeClient = undefined;
+            client = undefined;
+            spawnSync("omp", ["plugin", "config", "delete", "oh-my-omp", "startupRole"], {
+              stdio: "ignore",
+            });
+
+            const originalBoulderRaw = fs.readFileSync(boulderFilePath, "utf8");
+            try {
+              const parsedBoulder = JSON.parse(originalBoulderRaw) as Record<string, unknown>;
+              parsedBoulder.status = "in_progress";
+              fs.writeFileSync(
+                boulderFilePath,
+                `${JSON.stringify(parsedBoulder, null, 2)}\n`,
+                "utf8",
+              );
+
+              const beforeResumeUiCount = this.allUiLogs.length;
+              client = this.createTrackedClient();
+              await client.start();
+              await delay(2000);
+              await client.getState();
+
+              const resumeNotify = this.allUiLogs
+                .slice(beforeResumeUiCount)
+                .find(
+                  (u) =>
+                    u.method === "notify" &&
+                    u.summary.includes("Yarım kalan boulder planı bulundu"),
+                );
+              p5Assertions.push({
+                name: "In-progress boulder notification emitted on session_start when active",
+                passed: Boolean(resumeNotify),
+                detail: resumeNotify
+                  ? resumeNotify.summary
+                  : "No in-progress boulder resume notification observed on session_start.",
+              });
+            } finally {
+              fs.writeFileSync(boulderFilePath, originalBoulderRaw, "utf8");
+            }
+          }
 
           this.recordPhase("P5", p5Title, p5Start, p5Assertions, p5Notes);
         } catch (err) {

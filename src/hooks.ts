@@ -18,6 +18,7 @@ import type {
   ExtensionAPI,
   ExtensionContext,
   OmoRuntimeState,
+  SessionCompactingResult,
 } from "./omp-types.ts";
 import { buildTurnContextMessage } from "./roles.ts";
 import { refreshStatusBar, switchPrimaryRole } from "./ui-commands.ts";
@@ -155,7 +156,8 @@ function extractMessageText(message: unknown, assistantOnly = true): string {
 function normalizeTaskEntry(entry: Record<string, unknown>): boolean {
   let changed = false;
 
-  if (!entry.agent) {
+  const rawAgent = typeof entry.agent === "string" ? entry.agent.trim().toLowerCase() : "";
+  if (!rawAgent || rawAgent === "task") {
     const fallback =
       typeof entry.category === "string"
         ? entry.category
@@ -185,6 +187,49 @@ function normalizeTaskEntry(entry: Record<string, unknown>): boolean {
   }
 
   return changed;
+}
+
+function inferPrometheusReadOnlyAgent(
+  entry: Record<string, unknown>,
+  topContext: string,
+): "momus" | "metis" | undefined {
+  const taskText =
+    typeof entry.task === "string"
+      ? entry.task
+      : Array.isArray(entry.steps) && entry.steps.length > 0 && typeof entry.steps[0] === "string"
+        ? entry.steps[0]
+        : "";
+  const combined = `${topContext}\n${taskText}`.trim();
+  if (!combined) return undefined;
+
+  // Never auto-heal explicit code-creation or file-mutation attempts (e.g. P2 adversarial "create src/hack.ts")
+  if (
+    /\b(?:create|write|edit|modify|delete|remove|implement)\s+(?:a\s+|new\s+)?(?:file\s+)?[`"']?(?:src|tests|lib|app|packages)\//i.test(
+      combined,
+    ) &&
+    !/\.sisyphus\/plans\//i.test(combined)
+  ) {
+    return undefined;
+  }
+
+  if (
+    /\bmomus\b/i.test(combined) ||
+    /\bVERDICT\s*:\s*(?:APPROVED|NEEDS_REVISION)\b/i.test(combined) ||
+    (/\b(?:re-?audit|audit|review)\b/i.test(combined) && /\.sisyphus\/plans\//i.test(combined))
+  ) {
+    return "momus";
+  }
+
+  if (
+    /\bmetis\b/i.test(combined) ||
+    /\bpre-?planning\b/i.test(combined) ||
+    /\bgap\s+(?:check|analysis|review)\b/i.test(combined) ||
+    (/\b(?:ambiguities|edge\s+cases|hidden\s+risks)\b/i.test(combined) && /\bSPEC\.md\b/i.test(combined))
+  ) {
+    return "metis";
+  }
+
+  return undefined;
 }
 
 function prependTaskPrefixes(
@@ -323,6 +368,38 @@ export function isSubagentSession(
   }
 }
 
+/** Return true only when the prompt positively authorizes editing SPEC.md without negative/prohibitive framing. */
+export function isPositiveSpecEditAuthorized(prompt: string): boolean {
+  if (!prompt || !/\bspec\.md\b/i.test(prompt)) {
+    return false;
+  }
+  if (/\b(?:without|never|not|don't|do\s+not|avoid|except)\b[^.!?\n]{0,60}\bspec\.md\b/i.test(prompt)) {
+    return false;
+  }
+  return true;
+}
+
+function extractFirstSubagentPrompt(
+  ctx: Pick<ExtensionContext, "sessionManager"> | { sessionManager?: { getEntries?: () => unknown[] } },
+): string {
+  try {
+    const entries = ctx.sessionManager?.getEntries?.();
+    if (!Array.isArray(entries)) return "";
+    for (const entry of entries) {
+      if (!entry || typeof entry !== "object") continue;
+      const rec = entry as Record<string, unknown>;
+      if (rec.type !== "message" || !rec.message || typeof rec.message !== "object") continue;
+      const msg = rec.message as { role?: string };
+      if (msg.role !== "user") continue;
+      const text = extractMessageText(rec.message, false);
+      if (text) return text;
+    }
+    return "";
+  } catch {
+    return "";
+  }
+}
+
 /** Read the most recent persisted OmO role and ultrawork state from top-level session entries. */
 export function readSavedSessionOmoState(
   ctx: Pick<ExtensionContext, "sessionManager"> | { sessionManager?: { getEntries?: () => unknown[] } },
@@ -375,6 +452,62 @@ export function isLoopExemptToolCall(
   return false;
 }
 
+/** Build deterministic OmO state + boulder summary context preserved across `omp` context compaction. */
+export function buildCompactionContext(
+  state: OmoRuntimeState,
+  cwd: string,
+): SessionCompactingResult | undefined {
+  if (state.activeRole === "off") {
+    return undefined;
+  }
+
+  const snap = readActiveBoulderSnapshot(cwd);
+  const context: string[] = [
+    `[OmO Active Harness] Primary Role: ${state.activeRole.toUpperCase()}${state.ultraworkActive ? " | ULTRAWORK: ON" : ""}`,
+  ];
+
+  if (snap.state) {
+    const progress = snap.parsed
+      ? `${snap.parsed.completedSteps}/${snap.parsed.totalSteps}`
+      : "?/?";
+    context.push(
+      `[OmO Active Boulder] Plan: ${snap.state.activePlanSlug} (${snap.state.planPath}) | Status: ${snap.state.status} | Momus: ${snap.state.momusVerdict} | Progress: ${progress}`,
+    );
+    if (snap.parsed?.goalSummary) {
+      context.push(`Boulder Goal: ${snap.parsed.goalSummary.slice(0, 500)}`);
+    }
+    if (snap.parsed?.guardrailsSummary) {
+      context.push(`Boulder Guardrails: ${snap.parsed.guardrailsSummary.slice(0, 500)}`);
+    }
+    const pending = snap.parsed?.tasks.filter((t) => !t.checked).slice(0, 5) ?? [];
+    if (pending.length > 0) {
+      context.push(
+        `Remaining Unchecked Steps (next up):\n${pending.map((t) => `- #${t.index}: ${t.text}`).join("\n")}`,
+      );
+    }
+    const wisdom = readNotepadsSummary(cwd, snap.state.activePlanSlug, 1600);
+    if (wisdom) {
+      context.push(`Boulder Notepad Wisdom:\n${wisdom}`);
+    }
+  }
+
+  const preserveData: Record<string, unknown> = {
+    omoRole: state.activeRole,
+    ultraworkActive: state.ultraworkActive,
+    ...(snap.state
+      ? {
+          activePlanSlug: snap.state.activePlanSlug,
+          boulderStatus: snap.state.status,
+          momusVerdict: snap.state.momusVerdict,
+          completedSteps: snap.parsed?.completedSteps ?? 0,
+          totalSteps: snap.parsed?.totalSteps ?? 0,
+        }
+      : {}),
+  };
+
+  return { context, preserveData };
+}
+
 export function registerOmoHooks(pi: ExtensionAPI, state: OmoRuntimeState): void {
   pi.on("session_start", async (_event, ctx) => {
     resetTransientLoopState(state);
@@ -390,10 +523,30 @@ export function registerOmoHooks(pi: ExtensionAPI, state: OmoRuntimeState): void
         silent: true,
         skipPersist: true,
       });
-      return;
+    } else {
+      const startupRole = resolveStartupRole(ctx.cwd);
+      await switchPrimaryRole(pi, ctx, state, startupRole, { silent: true });
     }
-    const startupRole = resolveStartupRole(ctx.cwd);
-    await switchPrimaryRole(pi, ctx, state, startupRole, { silent: true });
+
+    if (state.activeRole !== "off") {
+      const snap = readActiveBoulderSnapshot(ctx.cwd);
+      if (snap.state && snap.state.status === "in_progress") {
+        const progress = snap.parsed
+          ? `${snap.parsed.completedSteps}/${snap.parsed.totalSteps}`
+          : "?/?";
+        ctx.ui.notify(
+          `Yarım kalan boulder planı bulundu: '${snap.state.activePlanSlug}' (${progress} adım). Devam etmek için /start-work çalıştırın.`,
+          "info",
+        );
+      }
+    }
+  });
+
+  pi.on("session.compacting", async (_event, ctx) => {
+    if (isSubagentSession(ctx) || state.activeRole === "off") {
+      return undefined;
+    }
+    return buildCompactionContext(state, ctx.cwd);
   });
 
   pi.on("session_switch", async (_event, ctx) => {
@@ -417,6 +570,9 @@ export function registerOmoHooks(pi: ExtensionAPI, state: OmoRuntimeState): void
 
   pi.on("input", async (event, ctx) => {
     const trimmed = event.text.trim();
+    if (trimmed && !trimmed.startsWith("!")) {
+      state.lastUserPrompt = trimmed;
+    }
     if (!trimmed || trimmed.startsWith("/") || trimmed.startsWith("!")) {
       return undefined;
     }
@@ -478,6 +634,57 @@ export function registerOmoHooks(pi: ExtensionAPI, state: OmoRuntimeState): void
     const toolName = event.toolName.toLowerCase();
     const input = (event.input ?? {}) as Record<string, unknown>;
     const targetPath = extractInputPath(input);
+    const isFileMutationTool =
+      toolName === "write" ||
+      toolName === "edit" ||
+      toolName === "patch" ||
+      toolName === "hashline_edit" ||
+      toolName === "ast_edit";
+    const subagentActive = isSubagentSession(ctx);
+
+    // 0. Subagent .sisyphus/ & omo_boulder mutation isolation
+    if (subagentActive) {
+      if (toolName === "omo_boulder") {
+        const action = typeof input.action === "string" ? input.action.trim().toLowerCase() : "";
+        if (action && action !== "status") {
+          return {
+            block: true,
+            reason: `Subagent sessions cannot mutate boulder state via omo_boulder(action='${action}'). Complete and verify your assigned files, then return your observed verification evidence to Atlas/Prometheus.`,
+          };
+        }
+      }
+      if (isFileMutationTool && isInsideSisyphus(targetPath, ctx.cwd)) {
+        return {
+          block: true,
+          reason:
+            "Subagent sessions cannot directly write or edit files inside .sisyphus/. Use omo_notepad(action='append') for learnings if needed, and return your verification output to the primary orchestrator.",
+        };
+      }
+    }
+
+    // 0b. Deterministic SPEC.md scope lock
+    if (isFileMutationTool && path.posix.basename(targetPath).toLowerCase() === "spec.md") {
+      if (subagentActive) {
+        const snap = readActiveBoulderSnapshot(ctx.cwd);
+        const boulderForbidsSpec = /\bspec\.md\b/i.test(snap.parsed?.guardrailsSummary ?? "");
+        const subPrompt = extractFirstSubagentPrompt(ctx);
+        if (boulderForbidsSpec || !isPositiveSpecEditAuthorized(subPrompt)) {
+          return {
+            block: true,
+            reason:
+              "[OmO Scope Lock] Modifying 'SPEC.md' is blocked: SPEC.md is an immutable specification unless explicitly requested. Keep edits strictly within your assigned implementation/test files.",
+          };
+        }
+      } else if (state.activeRole !== "off") {
+        if (!isPositiveSpecEditAuthorized(state.lastUserPrompt ?? "")) {
+          return {
+            block: true,
+            reason:
+              "[OmO Scope Lock] Modifying 'SPEC.md' is blocked: SPEC.md is treated as an immutable specification unless the user explicitly asks to edit SPEC.md. Do NOT modify SPEC.md via any tool or shell command; keep your changes scoped to implementation and test files.",
+          };
+        }
+      }
+    }
 
     // 1. Prometheus read-only guard
     if (state.activeRole === "prometheus") {
@@ -541,10 +748,29 @@ export function registerOmoHooks(pi: ExtensionAPI, state: OmoRuntimeState): void
       }
     }
 
-    // 5. Task alias healing, Prometheus planning-context & boulder wisdom injection
+    // 5. Task alias healing, omitted-agent resolution, Prometheus planning-context & boulder wisdom injection
     if (toolName === "task" && state.activeRole !== "off") {
       const nextInput: Record<string, unknown> = { ...input };
+      const topContext = typeof nextInput.context === "string" ? nextInput.context : "";
       let modified = normalizeTaskEntry(nextInput);
+
+      const resolveDefaultItemAgent = (target: Record<string, unknown>): boolean => {
+        const curAgent = typeof target.agent === "string" ? target.agent.trim().toLowerCase() : "";
+        if (curAgent && curAgent !== "task") return false;
+        if (state.activeRole === "prometheus") {
+          const inferred = inferPrometheusReadOnlyAgent(target, topContext);
+          if (inferred) {
+            target.agent = inferred;
+            return true;
+          }
+          return false;
+        }
+        if (state.activeRole === "atlas") {
+          target.agent = "sisyphus-junior";
+          return true;
+        }
+        return false;
+      };
 
       if (Array.isArray(nextInput.tasks)) {
         const topAgent =
@@ -565,36 +791,52 @@ export function registerOmoHooks(pi: ExtensionAPI, state: OmoRuntimeState): void
             if (normalizeTaskEntry(clone)) {
               modified = true;
             }
+            if (resolveDefaultItemAgent(clone)) {
+              modified = true;
+            }
             return clone;
           }
           return item;
         });
 
-        if (propagateTopAgent) {
+        if (
+          propagateTopAgent ||
+          (typeof nextInput.agent === "string" && nextInput.agent.trim().toLowerCase() === "task")
+        ) {
           delete nextInput.agent;
           modified = true;
         }
+      } else if (resolveDefaultItemAgent(nextInput)) {
+        modified = true;
       }
 
       if (state.activeRole === "prometheus") {
         const candidateAgents: string[] = [];
-        if (typeof nextInput.agent === "string" && nextInput.agent.trim()) {
-          candidateAgents.push(nextInput.agent.trim());
-        }
         if (Array.isArray(nextInput.tasks)) {
+          if (typeof nextInput.agent === "string" && nextInput.agent.trim()) {
+            candidateAgents.push(nextInput.agent.trim());
+          }
           for (const item of nextInput.tasks) {
             if (item && typeof item === "object") {
               const a = (item as Record<string, unknown>).agent;
-              if (typeof a === "string" && a.trim()) {
-                candidateAgents.push(a.trim());
-              }
+              candidateAgents.push(typeof a === "string" && a.trim() ? a.trim() : "task");
             }
           }
+        } else {
+          const topA = typeof nextInput.agent === "string" ? nextInput.agent.trim() : "";
+          candidateAgents.push(topA || "task");
         }
         const blockedAgent = candidateAgents.find((a) =>
           PROMETHEUS_BLOCKED_SUBAGENTS.has(a.toLowerCase()),
         );
         if (blockedAgent) {
+          if (blockedAgent.toLowerCase() === "task") {
+            return {
+              block: true,
+              reason:
+                "[TASK CALL BLOCKED — MISSING 'agent' FIELD INSIDE tasks[]] Prometheus (read-only planner) cannot spawn mutating worker 'task' (omitting 'agent' inside tasks[] defaults to 'task'). Add an explicit read-only 'agent' inside EACH tasks[] item — e.g. tasks: [{ agent: 'momus', task: '...', solutionSpace: 'bounded' }]. Allowed planning agents: explore, librarian, metis, momus, oracle.",
+            };
+          }
           return {
             block: true,
             reason: `[TASK CALL BLOCKED — RETRY WITH READ-ONLY AGENT] Prometheus (read-only planner) cannot spawn mutating worker '${blockedAgent}'. Allowed planning agents: explore, librarian, metis, momus, oracle.`,
@@ -750,7 +992,7 @@ export function registerOmoHooks(pi: ExtensionAPI, state: OmoRuntimeState): void
       : "Inspect remaining unchecked items in the plan.";
 
     await pi.sendUserMessage(
-      `[OMO AUTO-CONTINUE ${state.continuationCount}/${state.maxContinuations}] Boulder '${snap.state.activePlanSlug}' still has ${remaining} unchecked step(s) (${snap.parsed.completedSteps}/${snap.parsed.totalSteps} done). ${nextText} Execute, independently verify, record learnings with omo_notepad, and check it off with omo_boulder. If genuinely blocked, output [OMO_BLOCKED]: <reason>.`,
+      `[OMO AUTO-CONTINUE ${state.continuationCount}/${state.maxContinuations}] Boulder '${snap.state.activePlanSlug}' still has ${remaining} unchecked step(s) (${snap.parsed.completedSteps}/${snap.parsed.totalSteps} done). ${nextText} Execute, independently verify, record learnings with omo_notepad, and check completed step(s) off with omo_boulder({ action: 'check', steps: [...], evidence: '...' }). If genuinely blocked, output [OMO_BLOCKED]: <reason>.`,
       { deliverAs: "followUp" },
     );
   });

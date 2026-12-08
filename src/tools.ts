@@ -1,10 +1,14 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
 import {
-  checkPlanStep,
+  checkPlanSteps,
+  getPlanFilePath,
   listPlans,
   loadBoulderState,
   readActiveBoulderSnapshot,
   saveBoulderState,
   setMomusVerdict,
+  validatePlanMarkdown,
   writeBoulderPlan,
 } from "./boulder.ts";
 import {
@@ -12,7 +16,7 @@ import {
   listAvailableChatModels,
   OMO_TARGETS,
 } from "./config-bridge.ts";
-import { appendNotepad, readNotepadsSummary } from "./notepads.ts";
+import { appendNotepad, normalizeSlug, readNotepadsSummary } from "./notepads.ts";
 import type {
   ExtensionAPI,
   MomusVerdict,
@@ -22,10 +26,12 @@ import type {
 import { refreshStatusBar } from "./ui-commands.ts";
 
 interface BoulderToolParams {
-  action: "status" | "init" | "check" | "momus_verdict" | "complete" | "pause";
+  action: "status" | "init" | "activate" | "check" | "momus_verdict" | "complete" | "pause";
   slug?: string;
   content?: string;
+  overwrite?: boolean;
   step?: number;
+  steps?: number[];
   evidence?: string;
   verdict?: "APPROVED" | "NEEDS_REVISION";
   notes?: string;
@@ -45,26 +51,34 @@ export function registerOmoTools(pi: ExtensionAPI, state: OmoRuntimeState): void
     name: "omo_boulder",
     label: "OmO Boulder Plan",
     description:
-      "Manage .sisyphus/plans/ and .sisyphus/boulder.json: inspect status, initialize/validate a new plan, record Momus audit verdict, check off a verified step, or pause/complete.",
+      "Manage .sisyphus/plans/ and .sisyphus/boulder.json: inspect status, initialize/validate a new plan, record Momus audit verdict, check off one or multiple verified steps (step or steps[]), or pause/complete.",
     loadMode: "essential",
     strict: false,
     approval: "write",
     parameters: z.object({
       action: z
-        .enum(["status", "init", "check", "momus_verdict", "complete", "pause"])
+        .enum(["status", "init", "activate", "check", "momus_verdict", "complete", "pause"])
         .describe("Boulder action to perform"),
       slug: z
         .string()
         .optional()
-        .describe("Plan slug (used for 'init', e.g. 'auth-refactor')"),
+        .describe("Plan slug (used for 'init' and 'activate', e.g. 'auth-refactor')"),
       content: z
         .string()
         .optional()
         .describe("Full markdown plan content (required for 'init')"),
+      overwrite: z
+        .boolean()
+        .optional()
+        .describe("Set true only when intentionally replacing an existing uncompleted active boulder plan with a different slug"),
       step: z
         .number()
         .optional()
-        .describe("1-based step index to mark complete (required for 'check')"),
+        .describe("1-based step index to mark complete (for single-step 'check')"),
+      steps: z
+        .array(z.number())
+        .optional()
+        .describe("Multiple 1-based step indices to mark complete in a single wave call (e.g. [1, 2, 3])"),
       evidence: z
         .string()
         .optional()
@@ -124,6 +138,23 @@ export function registerOmoTools(pi: ExtensionAPI, state: OmoRuntimeState): void
               ],
             };
           }
+          const targetSlug = normalizeSlug(params.slug);
+          const existing = loadBoulderState(ctx.cwd);
+          if (
+            existing &&
+            existing.activePlanSlug !== targetSlug &&
+            existing.status !== "completed" &&
+            !params.overwrite
+          ) {
+            return {
+              content: [
+                {
+                  type: "text",
+                  text: `Error: Active boulder plan '${existing.activePlanSlug}' (status=${existing.status}, Momus=${existing.momusVerdict}) is not completed yet. Prometheus mode is strictly read-only for direct file creation/edits — do NOT overwrite '${existing.activePlanSlug}' with a throwaway plan for ad-hoc code requests (tell the user you are in read-only Prometheus mode and suggest /sisyphus, /ulw, or /start-work). If the user explicitly asked to replace '${existing.activePlanSlug}' with a new plan '${targetSlug}', pass overwrite: true.`,
+                },
+              ],
+            };
+          }
           const res = writeBoulderPlan(ctx.cwd, params.slug, params.content);
           refreshStatusBar(ctx, state);
           const warnText =
@@ -135,6 +166,79 @@ export function registerOmoTools(pi: ExtensionAPI, state: OmoRuntimeState): void
               {
                 type: "text",
                 text: `Boulder plan '${res.slug}' saved to ${res.planPath} (${res.validation.totalSteps} steps). Momus Verdict is PENDING — run task({ context: 'Audit .sisyphus/plans/${res.slug}.md', tasks: [{ agent: 'momus', task: 'Audit plan against codebase and SPEC', solutionSpace: 'bounded' }] }) next.${warnText}`,
+              },
+            ],
+          };
+        }
+
+        if (params.action === "activate") {
+          if (!params.slug || !params.slug.trim()) {
+            const allPlans = listPlans(ctx.cwd);
+            return {
+              content: [
+                {
+                  type: "text",
+                  text: `Error: 'activate' requires 'slug'. Available plans: ${
+                    allPlans.length > 0 ? allPlans.map((p) => p.slug).join(", ") : "none"
+                  }.`,
+                },
+              ],
+            };
+          }
+          const targetSlug = normalizeSlug(params.slug);
+          const planFile = getPlanFilePath(ctx.cwd, targetSlug);
+          if (!fs.existsSync(planFile)) {
+            const allPlans = listPlans(ctx.cwd);
+            return {
+              content: [
+                {
+                  type: "text",
+                  text: `Error: Plan '${targetSlug}' not found at ${planFile}. Available plans: ${
+                    allPlans.length > 0 ? allPlans.map((p) => p.slug).join(", ") : "none"
+                  }.`,
+                },
+              ],
+            };
+          }
+          const rawContent = fs.readFileSync(planFile, "utf8");
+          const parsed = validatePlanMarkdown(rawContent);
+          const existing = loadBoulderState(ctx.cwd);
+          const existingNotepad = readNotepadsSummary(ctx.cwd, targetSlug, 4000);
+          const notepadVerdictMatch = /Momus audit verdict:\s*\*\*(APPROVED|NEEDS_REVISION)\*\*/i.exec(
+            existingNotepad,
+          );
+          const inferredVerdict: MomusVerdict =
+            existing && existing.activePlanSlug === targetSlug
+              ? existing.momusVerdict
+              : notepadVerdictMatch
+                ? (notepadVerdictMatch[1].toUpperCase() as MomusVerdict)
+                : "PENDING";
+          const nextStatus =
+            parsed.totalSteps > 0 && parsed.completedSteps >= parsed.totalSteps
+              ? "completed"
+              : existing?.activePlanSlug === targetSlug && existing.status === "in_progress"
+                ? "in_progress"
+                : "ready";
+          const savedState = {
+            activePlanSlug: targetSlug,
+            planPath: path.join(".sisyphus", "plans", `${targetSlug}.md`).replace(/\\/g, "/"),
+            status: nextStatus as "ready" | "in_progress" | "completed",
+            momusVerdict: inferredVerdict,
+            momusNotes: existing?.activePlanSlug === targetSlug ? existing.momusNotes : undefined,
+            startedAt:
+              existing?.activePlanSlug === targetSlug
+                ? existing.startedAt
+                : new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          };
+          saveBoulderState(ctx.cwd, savedState);
+          state.lastCompletedSteps = parsed.completedSteps;
+          refreshStatusBar(ctx, state);
+          return {
+            content: [
+              {
+                type: "text",
+                text: `Activated boulder plan '${targetSlug}' (${parsed.completedSteps}/${parsed.totalSteps} steps, status=${savedState.status}, Momus=${savedState.momusVerdict}).`,
               },
             ],
           };
@@ -168,26 +272,42 @@ export function registerOmoTools(pi: ExtensionAPI, state: OmoRuntimeState): void
         }
 
         if (params.action === "check") {
-          if (typeof params.step !== "number" || !params.evidence) {
+          const collectedSteps: number[] = [];
+          if (Array.isArray(params.steps)) {
+            for (const n of params.steps) {
+              if (typeof n === "number" && Number.isFinite(n)) {
+                collectedSteps.push(n);
+              }
+            }
+          }
+          if (typeof params.step === "number" && Number.isFinite(params.step)) {
+            collectedSteps.push(params.step);
+          }
+
+          if (collectedSteps.length === 0 || !params.evidence) {
             return {
               content: [
                 {
                   type: "text",
-                  text: "Error: 'check' requires both numeric 'step' and verification 'evidence'. [Retry Hint: omo_boulder({ action: 'check', step: 1, evidence: 'bun test passed (16 pass, 0 fail)' })]",
+                  text: "Error: 'check' requires 'step' (number) or 'steps' (number[]) plus verification 'evidence'. [Retry Hint: omo_boulder({ action: 'check', steps: [1, 2], evidence: 'bun test passed (16 pass, 0 fail)' })]",
                 },
               ],
             };
           }
-          const res = checkPlanStep(ctx.cwd, params.step, params.evidence, state.activeRole);
+          const res = checkPlanSteps(ctx.cwd, collectedSteps, params.evidence, state.activeRole);
           state.lastCompletedSteps = res.parsed.completedSteps;
           state.stalledTurns = 0;
           refreshStatusBar(ctx, state);
           const remaining = res.parsed.totalSteps - res.parsed.completedSteps;
+          const summary =
+            res.checkedSteps.length === 1
+              ? `Step ${res.checkedSteps[0]!.index} checked off (${res.parsed.completedSteps}/${res.parsed.totalSteps} done, ${remaining} remaining): ${res.checkedSteps[0]!.text}\nEvidence saved: ${res.checkedSteps[0]!.evidencePath}`
+              : `Steps ${res.checkedSteps.map((s) => `#${s.index}`).join(", ")} checked off (${res.parsed.completedSteps}/${res.parsed.totalSteps} done, ${remaining} remaining).\nEvidence saved: ${res.checkedSteps.map((s) => s.evidencePath).join(", ")}`;
           return {
             content: [
               {
                 type: "text",
-                text: `Step ${params.step} checked off (${res.parsed.completedSteps}/${res.parsed.totalSteps} done, ${remaining} remaining): ${res.stepText}\nEvidence saved: ${res.evidencePath}`,
+                text: summary,
               },
             ],
           };

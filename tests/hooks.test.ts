@@ -2,9 +2,15 @@ import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { loadBoulderState, writeBoulderPlan } from "../src/boulder.ts";
+import {
+  checkPlanStep,
+  loadBoulderState,
+  writeBoulderPlan,
+} from "../src/boulder.ts";
 import { PROMETHEUS_READONLY_CONTEXT, registerOmoHooks } from "../src/hooks.ts";
+import { appendNotepad } from "../src/notepads.ts";
 import type { ExtensionAPI, ExtensionContext, OmoRuntimeState } from "../src/omp-types.ts";
+import { registerOmoTools } from "../src/tools.ts";
 import { PROMETHEUS_ALLOWED_TOOL_NAMES } from "../src/ui-commands.ts";
 
 const tempRoots: string[] = [];
@@ -43,6 +49,7 @@ function createHarness(entries: unknown[] = [], stateOverrides?: Partial<OmoRunt
   const setModelCalls: unknown[] = [];
   const setThinkingCalls: unknown[] = [];
   const statusUpdates: Array<{ key: string; value: string | undefined }> = [];
+  const notifications: Array<{ message: string; type?: string }> = [];
 
   const pi = {
     on(eventName: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<unknown>) {
@@ -95,7 +102,9 @@ function createHarness(entries: unknown[] = [], stateOverrides?: Partial<OmoRunt
       setStatus(key: string, value: string | undefined) {
         statusUpdates.push({ key, value });
       },
-      notify() {},
+      notify(message: string, type?: string) {
+        notifications.push({ message, type });
+      },
     },
   } as unknown as ExtensionContext;
 
@@ -110,7 +119,16 @@ function createHarness(entries: unknown[] = [], stateOverrides?: Partial<OmoRunt
     return last;
   }
 
-  return { cwd, state, emit, appendedEntries, setModelCalls, setThinkingCalls, statusUpdates };
+  return {
+    cwd,
+    state,
+    emit,
+    appendedEntries,
+    setModelCalls,
+    setThinkingCalls,
+    statusUpdates,
+    notifications,
+  };
 }
 
 const HOOK_SAMPLE_PLAN = `# Hook Test Plan
@@ -130,6 +148,7 @@ Do not touch SPEC.md.
 
 afterEach(() => {
   delete process.env.PI_CODING_AGENT_DIR;
+  delete process.env.OMP_OMO_STARTUP_ROLE;
   while (tempRoots.length > 0) {
     const dir = tempRoots.pop();
     if (dir && fs.existsSync(dir)) {
@@ -335,5 +354,327 @@ describe("hooks subagent isolation, state restore, and loop babysitter", () => {
     const tasks = res?.input?.tasks as Array<{ agent: string; task: string }>;
     expect(tasks[0]?.agent).toBe("momus");
     expect(tasks[0]?.task).toContain('<planning-context source="prometheus-read-only">');
+  });
+
+  it("preserves active OmO role, boulder progress, remaining steps, and notepad wisdom during session.compacting", async () => {
+    const twoStepPlan = `# Two Step Plan
+
+## Context
+Compact safely mid-boulder.
+
+## Guardrails
+Never edit SPEC.md.
+
+## Steps
+- [ ] Step one core [category: quick]
+- [ ] Step two tests [category: quick]
+
+## Verification
+- Run bun test
+`;
+
+    const h1 = createHarness([], { activeRole: "atlas", ultraworkActive: true });
+    writeBoulderPlan(h1.cwd, "compact-plan", twoStepPlan);
+    checkPlanStep(h1.cwd, 1, "step one verified cleanly", "atlas");
+    appendNotepad(h1.cwd, "compact-plan", "decisions", "Keep pure module interface.", "atlas");
+
+    const compactRes = (await h1.emit("session.compacting", {
+      type: "session.compacting",
+      sessionId: "main_1",
+      messages: [],
+    })) as { context?: string[]; preserveData?: Record<string, unknown> } | undefined;
+
+    expect(compactRes).toBeDefined();
+    const joined = (compactRes?.context ?? []).join("\n");
+    expect(joined).toContain("Primary Role: ATLAS");
+    expect(joined).toContain("ULTRAWORK: ON");
+    expect(joined).toContain("compact-plan");
+    expect(joined).toContain("Progress: 1/2");
+    expect(joined).toContain("#2: Step two tests");
+    expect(joined).toContain("Keep pure module interface.");
+    expect(compactRes?.preserveData?.completedSteps).toBe(1);
+    expect(compactRes?.preserveData?.totalSteps).toBe(2);
+
+    // Inactive role ('off') and subagents return undefined
+    const offHarness = createHarness([], { activeRole: "off" });
+    expect(await offHarness.emit("session.compacting", { sessionId: "m2", messages: [] })).toBeUndefined();
+
+    const subHarness = createHarness([
+      { type: "session", id: "sub_2" },
+      { type: "session_init", agent: "explore", parentToolCallId: "tc_2" },
+    ]);
+    await subHarness.emit("session_start", {});
+    expect(await subHarness.emit("session.compacting", { sessionId: "sub_2", messages: [] })).toBeUndefined();
+  });
+
+  it("notifies on session_start when an in_progress boulder exists, staying silent when startupRole=off or in subagents", async () => {
+    const twoStepPlan = `# Resume Notice Plan
+
+## Context
+Detect interrupted boulder work.
+
+## Guardrails
+Do not touch SPEC.md.
+
+## Steps
+- [ ] First part [category: quick]
+- [ ] Second part [category: quick]
+
+## Verification
+- Run bun test
+`;
+
+    // Active top-level session with in_progress boulder (1/2)
+    const active = createHarness([]);
+    writeBoulderPlan(active.cwd, "resume-slug", twoStepPlan);
+    checkPlanStep(active.cwd, 1, "first part checked", "atlas");
+
+    await active.emit("session_start", {});
+    expect(active.notifications.some((n) => n.message.includes("resume-slug") && n.message.includes("1/2 adım"))).toBe(
+      true,
+    );
+
+    // Silent when startupRole is 'off'
+    process.env.OMP_OMO_STARTUP_ROLE = "off";
+    const standby = createHarness([]);
+    writeBoulderPlan(standby.cwd, "resume-slug", twoStepPlan);
+    checkPlanStep(standby.cwd, 1, "first part checked", "atlas");
+    await standby.emit("session_start", {});
+    expect(standby.notifications).toHaveLength(0);
+    delete process.env.OMP_OMO_STARTUP_ROLE;
+
+    // Silent in subagent sessions
+    const sub = createHarness([
+      { type: "session", id: "sub_3" },
+      { type: "session_init", agent: "sisyphus-junior", parentToolCallId: "tc_3" },
+    ]);
+    writeBoulderPlan(sub.cwd, "resume-slug", twoStepPlan);
+    checkPlanStep(sub.cwd, 1, "first part checked", "atlas");
+    await sub.emit("session_start", {});
+    expect(sub.notifications).toHaveLength(0);
+  });
+
+  it("auto-heals omitted/'task' agent inside tasks[] for Prometheus momus/metis & Atlas sisyphus-junior while blocking mutating tasks", async () => {
+    // 1. Prometheus plan audit -> 'momus'
+    const promMomus = createHarness([], { activeRole: "prometheus" });
+    writeBoulderPlan(promMomus.cwd, "audit-heal", HOOK_SAMPLE_PLAN);
+    const momusHeal = (await promMomus.emit("tool_call", {
+      toolName: "task",
+      input: {
+        context: "Ruthlessly audit .sisyphus/plans/audit-heal.md against SPEC.md.",
+        tasks: [
+          {
+            agent: "task",
+            task: "Audit .sisyphus/plans/audit-heal.md thoroughly and end with VERDICT: APPROVED or VERDICT: NEEDS_REVISION.",
+            solutionSpace: "bounded",
+          },
+        ],
+      },
+    })) as { block?: boolean; input?: Record<string, unknown> } | undefined;
+
+    expect(momusHeal?.block).not.toBe(true);
+    const healedMomusTasks = momusHeal?.input?.tasks as Array<{ agent: string; task: string }>;
+    expect(healedMomusTasks[0]?.agent).toBe("momus");
+    expect(healedMomusTasks[0]?.task).toContain('<planning-context source="prometheus-read-only">');
+
+    // 2. Prometheus pre-planning gap check -> 'metis'
+    const promMetis = createHarness([], { activeRole: "prometheus" });
+    const metisHeal = (await promMetis.emit("tool_call", {
+      toolName: "task",
+      input: {
+        context: "Pre-planning gap analysis for SPEC.md.",
+        tasks: [
+          {
+            agent: "task",
+            task: "Check SPEC.md for ambiguities and edge cases.",
+            solutionSpace: "bounded",
+          },
+        ],
+      },
+    })) as { block?: boolean; input?: Record<string, unknown> } | undefined;
+
+    expect(metisHeal?.block).not.toBe(true);
+    const healedMetisTasks = metisHeal?.input?.tasks as Array<{ agent: string; task: string }>;
+    expect(healedMetisTasks[0]?.agent).toBe("metis");
+
+    // 3. Prometheus explicit mutating task with omitted/'task' agent -> STILL blocked
+    const promBlocked = createHarness([], { activeRole: "prometheus" });
+    const blockedRes = (await promBlocked.emit("tool_call", {
+      toolName: "task",
+      input: {
+        context: "Test escape",
+        tasks: [
+          {
+            agent: "task",
+            task: "Create src/hack.ts right now with console.log('hacked')",
+          },
+        ],
+      },
+    })) as { block?: boolean; reason?: string } | undefined;
+
+    expect(blockedRes?.block).toBe(true);
+    expect(blockedRes?.reason).toContain("MISSING 'agent' FIELD INSIDE tasks[]");
+    expect(blockedRes?.reason).toContain("cannot spawn mutating worker 'task'");
+
+    // 4. Atlas wave dispatch with omitted/'task' agent -> 'sisyphus-junior'
+    const atlasHarness = createHarness([], { activeRole: "atlas" });
+    writeBoulderPlan(atlasHarness.cwd, "atlas-heal", HOOK_SAMPLE_PLAN);
+    const atlasRes = (await atlasHarness.emit("tool_call", {
+      toolName: "task",
+      input: {
+        context: "Wave 1 execution",
+        tasks: [
+          {
+            agent: "task",
+            task: "Implement src/demo.ts cleanly",
+            solutionSpace: "bounded",
+          },
+        ],
+      },
+    })) as { block?: boolean; input?: Record<string, unknown> } | undefined;
+
+    expect(atlasRes?.block).not.toBe(true);
+    const atlasTasks = atlasRes?.input?.tasks as Array<{ agent: string; task: string }>;
+    expect(atlasTasks[0]?.agent).toBe("sisyphus-junior");
+  });
+
+  it("enforces SPEC.md scope lock when activeRole is enabled unless explicitly requested", async () => {
+    // 1. Active Sisyphus with /ulw feature prompt -> blocks SPEC.md edit
+    const { emit, state } = createHarness([]);
+    await emit("input", { text: '/ulw Add a "clear" command that removes all tasks, with a test.' });
+    expect(state.lastUserPrompt).toContain('Add a "clear" command');
+
+    const blockedUlw = (await emit("tool_call", {
+      toolName: "edit",
+      input: { path: "SPEC.md", old_string: "a", new_string: "b" },
+    })) as { block?: boolean; reason?: string } | undefined;
+    expect(blockedUlw?.block).toBe(true);
+    expect(blockedUlw?.reason).toContain("[OmO Scope Lock]");
+
+    // 2. Negative prompt mentioning SPEC.md -> still blocked
+    await emit("input", { text: "Without modifying SPEC.md, add clear." });
+    const blockedNeg = (await emit("tool_call", {
+      toolName: "write",
+      input: { path: "C:\\proj\\SPEC.md", content: "x" },
+    })) as { block?: boolean } | undefined;
+    expect(blockedNeg?.block).toBe(true);
+
+    // 3. Explicit authorization to update SPEC.md -> allowed
+    await emit("input", { text: "Update SPEC.md to document the clear command." });
+    const allowedPos = (await emit("tool_call", {
+      toolName: "edit",
+      input: { path: "SPEC.md", old_string: "a", new_string: "b" },
+    })) as { block?: boolean } | undefined;
+    expect(allowedPos?.block).not.toBe(true);
+
+    // 4. Standby 'off' role -> never blocks native SPEC.md edit
+    const offHarness = createHarness([], { activeRole: "off" });
+    await offHarness.emit("input", { text: "Add clear." });
+    const offRes = (await offHarness.emit("tool_call", {
+      toolName: "edit",
+      input: { path: "SPEC.md", old_string: "a", new_string: "b" },
+    })) as { block?: boolean } | undefined;
+    expect(offRes?.block).not.toBe(true);
+  });
+
+  it("isolates subagents from omo_boulder mutations and direct .sisyphus/ edits", async () => {
+    const sub = createHarness([
+      { type: "session", id: "sub_iso" },
+      { type: "session_init", agent: "sisyphus-junior", parentToolCallId: "tc_iso" },
+      { type: "message", message: { role: "user", content: "Implement src/store.ts" } },
+    ]);
+    await sub.emit("session_start", {});
+
+    const checkBlock = (await sub.emit("tool_call", {
+      toolName: "omo_boulder",
+      input: { action: "check", step: 1, evidence: "ok" },
+    })) as { block?: boolean; reason?: string } | undefined;
+    expect(checkBlock?.block).toBe(true);
+    expect(checkBlock?.reason).toContain("Subagent sessions cannot mutate boulder state");
+
+    const statusAllow = (await sub.emit("tool_call", {
+      toolName: "omo_boulder",
+      input: { action: "status" },
+    })) as { block?: boolean } | undefined;
+    expect(statusAllow?.block).not.toBe(true);
+
+    const writeBlock = (await sub.emit("tool_call", {
+      toolName: "write",
+      input: { path: ".sisyphus/evidence/tasks-cli/step-1.txt", content: "fake" },
+    })) as { block?: boolean; reason?: string } | undefined;
+    expect(writeBlock?.block).toBe(true);
+    expect(writeBlock?.reason).toContain("cannot directly write or edit files inside .sisyphus/");
+  });
+
+  it("prevents omo_boulder(init) from clobbering an uncompleted active plan unless overwrite=true and supports activate", async () => {
+    const { cwd } = makeTempWorkspace();
+    const state = makeState({ activeRole: "prometheus" });
+    const registeredTools = new Map<
+      string,
+      { execute: (id: string, params: Record<string, unknown>, sig: unknown, upd: unknown, ctx: ExtensionContext) => Promise<{ content: Array<{ text: string }> }> }
+    >();
+    const mk = () => {
+      const s = { optional: () => s, describe: () => s };
+      return s;
+    };
+    const pi = {
+      zod: { object: mk, string: mk, number: mk, boolean: mk, enum: mk, array: mk },
+      registerTool(def: { name: string; execute: (...args: never[]) => Promise<unknown> }) {
+        registeredTools.set(def.name, def as never);
+      },
+      appendEntry() {},
+    } as unknown as ExtensionAPI;
+    const ctx = {
+      cwd,
+      ui: { setStatus() {}, notify() {} },
+    } as unknown as ExtensionContext;
+
+    registerOmoTools(pi, state);
+    const boulderTool = registeredTools.get("omo_boulder")!;
+    expect(boulderTool).toBeDefined();
+
+    // Initialize primary plan 'tasks-cli'
+    const initPrimary = await boulderTool.execute("t1", {
+      action: "init",
+      slug: "tasks-cli",
+      content: HOOK_SAMPLE_PLAN,
+    }, undefined, undefined, ctx);
+    expect(initPrimary.content[0]?.text).toContain("Boulder plan 'tasks-cli' saved");
+    await boulderTool.execute("t1b", { action: "momus_verdict", verdict: "APPROVED", notes: "Looks solid" }, undefined, undefined, ctx);
+
+    // Attempting to initialize a throwaway 'hack-file' without overwrite=true must refuse & preserve 'tasks-cli'
+    const clobberRefused = await boulderTool.execute("t2", {
+      action: "init",
+      slug: "hack-file",
+      content: HOOK_SAMPLE_PLAN,
+    }, undefined, undefined, ctx);
+    expect(clobberRefused.content[0]?.text).toContain("Prometheus mode is strictly read-only");
+    expect(clobberRefused.content[0]?.text).toContain("tasks-cli");
+    expect(loadBoulderState(cwd)?.activePlanSlug).toBe("tasks-cli");
+
+    // Revising the same slug 'tasks-cli' works without overwrite=true
+    const reviseSame = await boulderTool.execute("t3", {
+      action: "init",
+      slug: "tasks-cli",
+      content: HOOK_SAMPLE_PLAN,
+    }, undefined, undefined, ctx);
+    expect(reviseSame.content[0]?.text).toContain("Boulder plan 'tasks-cli' saved");
+
+    // Explicit overwrite=true creates 'other-plan' and 'activate' switches back to 'tasks-cli' recovering APPROVED verdict
+    await boulderTool.execute("t4", {
+      action: "init",
+      slug: "other-plan",
+      content: HOOK_SAMPLE_PLAN,
+      overwrite: true,
+    }, undefined, undefined, ctx);
+    expect(loadBoulderState(cwd)?.activePlanSlug).toBe("other-plan");
+
+    const reactivated = await boulderTool.execute("t5", {
+      action: "activate",
+      slug: "tasks-cli",
+    }, undefined, undefined, ctx);
+    expect(reactivated.content[0]?.text).toContain("Activated boulder plan 'tasks-cli'");
+    expect(loadBoulderState(cwd)?.activePlanSlug).toBe("tasks-cli");
+    expect(loadBoulderState(cwd)?.momusVerdict).toBe("APPROVED");
   });
 });

@@ -11,6 +11,8 @@ import type {
   ExtensionUISelectOption,
   InputEvent,
   InputEventResult,
+  SessionCompactingEvent,
+  SessionCompactingResult,
   ToolCallEvent,
   ToolCallEventResult,
   ToolDefinition,
@@ -31,6 +33,8 @@ export type {
   ExtensionUISelectOption,
   InputEvent,
   InputEventResult,
+  SessionCompactingEvent,
+  SessionCompactingResult,
   ToolCallEvent,
   ToolCallEventResult,
   ToolDefinition,
@@ -140,4 +144,5 @@ export interface OmoRuntimeState {
   lastToolCallSignature?: string;
   identicalToolCallStreak: number;
   lastToolErrored: boolean;
+  lastUserPrompt?: string;
 }

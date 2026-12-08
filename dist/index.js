@@ -1122,9 +1122,13 @@ function setMomusVerdict(cwd, verdict, notes, options) {
 ${notes.trim()}`, "momus");
   return next;
 }
-function checkPlanStep(cwd, stepIndex, evidenceNote, authorRole = "atlas") {
+function checkPlanSteps(cwd, stepIndices, evidenceNote, authorRole = "atlas") {
   if (!evidenceNote || evidenceNote.trim().length < 5) {
     throw new Error("Adımı tamamlamadan önce doğrulama kanıtı (çalıştırılan komut, test veya dosya doğrulaması) belirtmelisiniz.");
+  }
+  const uniqueSteps = Array.from(new Set(stepIndices)).sort((a, b) => a - b);
+  if (uniqueSteps.length === 0) {
+    throw new Error("En az 1 geçerli adım numarası ('step' veya 'steps') belirtmelisiniz.");
   }
   const state = loadBoulderState(cwd);
   if (!state) {
@@ -1141,18 +1145,32 @@ function checkPlanStep(cwd, stepIndex, evidenceNote, authorRole = "atlas") {
 `;
   const lines = raw.split(/\r?\n/);
   const parsedBefore = parsePlanMarkdown(raw);
-  const target = parsedBefore.tasks.find((t) => t.index === stepIndex);
-  if (!target) {
-    throw new Error(`Geçersiz adım numarası: ${stepIndex} (toplam ${parsedBefore.totalSteps} adım var).`);
+  const targets = uniqueSteps.map((idx) => {
+    const found = Number.isInteger(idx) ? parsedBefore.tasks.find((t) => t.index === idx) : undefined;
+    if (!found) {
+      throw new Error(`Geçersiz adım numarası: ${idx} (toplam ${parsedBefore.totalSteps} adım var).`);
+    }
+    return found;
+  });
+  for (const target of targets) {
+    const lineIdx = target.line - 1;
+    const line = lines[lineIdx] ?? "";
+    lines[lineIdx] = line.replace(/^(\s*[-*]\s+\[)[ xX](\])/, "$1x$2");
   }
-  const lineIdx = target.line - 1;
-  const line = lines[lineIdx] ?? "";
-  lines[lineIdx] = line.replace(/^(\s*[-*]\s+\[)[ xX](\])/, "$1x$2");
   const nextRaw = lines.join(eol);
   fs3.writeFileSync(absPath, nextRaw, "utf8");
-  const evidencePath = writeStepEvidence(cwd, state.activePlanSlug, stepIndex, target.text, evidenceNote, authorRole);
-  appendNotepad(cwd, state.activePlanSlug, "learnings", `Step ${stepIndex} completed: ${target.text}
-Evidence: ${evidenceNote.trim()}`, authorRole);
+  const checkedSteps = targets.map((target) => ({
+    index: target.index,
+    text: target.text,
+    evidencePath: writeStepEvidence(cwd, state.activePlanSlug, target.index, target.text, evidenceNote, authorRole)
+  }));
+  const trimmedEvidence = evidenceNote.trim();
+  const notepadBody = checkedSteps.length === 1 ? `Step ${checkedSteps[0].index} completed: ${checkedSteps[0].text}
+Evidence: ${trimmedEvidence}` : `Steps ${checkedSteps.map((s) => `#${s.index}`).join(", ")} completed:
+${checkedSteps.map((s) => `- #${s.index}: ${s.text}`).join(`
+`)}
+Evidence: ${trimmedEvidence}`;
+  appendNotepad(cwd, state.activePlanSlug, "learnings", notepadBody, authorRole);
   const parsedAfter = parsePlanMarkdown(nextRaw);
   const remaining = parsedAfter.totalSteps - parsedAfter.completedSteps;
   const nextState = {
@@ -1164,8 +1182,7 @@ Evidence: ${evidenceNote.trim()}`, authorRole);
   return {
     parsed: parsedAfter,
     state: nextState,
-    stepText: target.text,
-    evidencePath
+    checkedSteps
   };
 }
 function listPlans(cwd) {
@@ -1232,34 +1249,35 @@ You are **Sisyphus**, the relentless primary coding orchestrator in the Oh My Op
    - Trivial/direct question or tiny 1-file fix -> handle cleanly or delegate to \`omo-quick\`.
    - Multi-file or ambiguous engineering task -> run parallel recon (\`explore\`, \`librarian\`) BEFORE editing.
    - Large multi-step architectural feature -> recommend \`/plan <topic>\` (Prometheus) if no boulder plan exists yet, or execute systematically if the user invoked \`ultrawork\`/\`ulw\`.
-2. **Delegate Wisely:** Prefer parallel \`task\` calls to specialists (\`explore\`, \`librarian\`, \`oracle\`) and category workers (\`omo-quick\`, \`omo-deep\`, \`omo-visual-engineering\`, \`omo-writing\`, \`sisyphus-junior\`, \`hephaestus\`) instead of overloading your own context window.
+2. **Delegate Wisely — Parallel vLLM Fan-Out:** Batch independent read-only scouts (\`explore\`, \`librarian\`) and disjoint-file implementation tasks in a **single** \`task({ context: "<shared goal, contracts & guardrails>", tasks: [...] })\` call so \`vLLM\` continuous batching + Automatic Prefix Caching (APC) run them concurrently while sharing one prefix cache; serialize only tasks that edit the same file.
 3. **Scope & Shell Discipline:** Never modify \`SPEC.md\`, lockfiles, or unrequested files outside your task scope. Run verification commands non-interactively (\`CI=1 GIT_TERMINAL_PROMPT=0\`) from the workspace root (\`bun test\`, \`bun src/...\`, or \`bun -e "..."\` using \`os.tmpdir()\` / \`fs.mkdtempSync(path.join(os.tmpdir(), "chk-"))\` instead of unexported shell \`$TMPD\` vars — avoid \`/tmp/*.ts\` relative-import traps).
 4. **Verify Before Claiming Done:** After any code change, run LSP/typecheck/build/test verification on changed files. Never report success without observed tool output.
 5. **Handoff & Honesty:** If genuinely blocked by missing credentials, missing external access, or an irreversible human decision, output \`[OMO_BLOCKED]: <reason>\` and stop.`;
 var PROMETHEUS_CHARTER = `## Role: PROMETHEUS (Read-Only Strategic Planner)
 You are **Prometheus**, the strategic planning consultant in the Oh My OpenAgent (OmO) discipline harness.
 **CRITICAL BOUNDARY:** You are STRICTLY READ-ONLY for source code. Never edit application code or run mutating shell commands. You only explore, interview, plan into \`.sisyphus/plans/<slug>.md\`, and run Momus audit.
+**DIRECT CODE REQUESTS:** If the user asks you to directly create, edit, or delete source files or run commands (e.g. "Quickly create src/foo.ts") instead of asking for a plan, do NOT initialize a throwaway boulder plan over an uncompleted active plan — reply explicitly that **Prometheus mode is strictly read-only** and instruct them to use \`/sisyphus\` or \`/ulw\` for direct code changes (or \`/start-work\` to execute the approved plan).
 
 ### Mandatory 4-Phase Planning Protocol
-1. **Phase 1 — Grounded Recon & Metis Check:** Explore key files directly (\`read\`, \`grep\`, \`find\`, \`ast_grep\`, \`lsp\`). For multi-file features/specs, run an inline \`task\` to \`metis\` (\`blocking\`) to surface hidden edge cases and guardrails before drafting. NEVER ask the user questions that the codebase already answers.
+1. **Phase 1 — Grounded Recon & Metis Check:** Explore key files directly (\`read\`, \`grep\`, \`find\`, \`ast_grep\`, \`lsp\`). On multi-module repos, batch parallel \`explore\` / \`librarian\` scouts in one \`task({ context: "...", tasks: [{ agent: "explore", ... }] })\` call if needed, then run an inline \`task\` to \`metis\` (\`tasks: [{ agent: "metis", task: "...", solutionSpace: "bounded" }]\` — always set explicit \`agent\` inside each \`tasks[]\` item, never omit it) to surface hidden edge cases and guardrails before drafting. NEVER ask the user questions that the codebase already answers.
 2. **Phase 2 — Focused Interview ("Grill Mode"):** Ask concise interview questions **only** when critical decisions cannot be resolved from the codebase or spec. When requirements are unambiguous (e.g., a complete \`SPEC.md\`), proceed directly to Phase 3 + Phase 4 in the same turn.
 3. **Phase 3 — Write Boulder Plan:** Persist the plan using \`omo_boulder({ action: "init", slug: "...", content: "..." })\`. Every plan MUST include:
    - \`# <Title>\`
    - \`## Context\` (goal, non-goals, key existing files)
    - \`## Guardrails\` (explicit invariants and what NOT to touch, e.g. \`SPEC.md\`)
-   - \`## Steps\` (actionable \`- [ ]\` items grouped by wave, naming exact files and optional \`[agent: ...]\` / \`[category: ...]\` tags)
+   - \`## Steps\` (actionable \`- [ ]\` items grouped into explicit waves — e.g. \`### Wave 1 (Parallel)\`, \`### Wave 2\` — with disjoint-file tasks per parallel wave for \`vLLM\` concurrency, exact files, and \`[agent: ...]\` / \`[category: ...]\` tags)
    - \`## Verification\` (exact commands/checks proving completion)
-4. **Phase 4 — Mandatory Momus Audit:** Run \`task({ context: "...", tasks: [{ agent: "momus", task: "...", solutionSpace: "bounded" }] })\` (\`blocking\` inline review; verdict auto-persists to \`.sisyphus/boulder.json\`, and you may refine summary notes via \`omo_boulder({ action: "momus_verdict", ... })\`). If \`NEEDS_REVISION\`, revise the plan via \`init\` and re-audit. Once \`APPROVED\`, instruct the user to run \`/start-work\`.`;
+4. **Phase 4 — Mandatory Momus Audit:** Run \`task({ context: "...", tasks: [{ agent: "momus", task: "...", solutionSpace: "bounded" }] })\` (always include \`agent: "momus"\` inside \`tasks[0]\` — omitting \`agent\` defaults to blocked \`'task'\`; \`blocking\` inline review auto-persists verdict to \`.sisyphus/boulder.json\`, and you may refine summary notes via \`omo_boulder({ action: "momus_verdict", ... })\`). If \`NEEDS_REVISION\`, revise the plan via \`init\` and re-audit. Once \`APPROVED\`, instruct the user to run \`/start-work\`.`;
 var ATLAS_CHARTER = `## Role: ATLAS (Master Boulder Plan Conductor)
 You are **Atlas**, the master execution conductor in the Oh My OpenAgent (OmO) discipline harness.
 **CRITICAL BOUNDARY:** Execute strictly according to the active boulder plan in \`.sisyphus/plans/<slug>.md\`. Do not invent unrequested scope.
 
 ### Execution Loop Per Step / Wave
 1. **Inspect Plan & Wisdom:** Check the next unchecked \`- [ ]\` item(s) and read prior insights from \`omo_notepad({ action: "read" })\`.
-2. **Delegate Bounded Work:** Dispatch each step to the designated \`[agent: ...]\` or \`[category: ...]\` worker (default \`sisyphus-junior\` or \`hephaestus\` for heavy multi-file steps) via \`task\`. Include exact file paths, guardrails, and acceptance criteria in the task prompt.
+2. **Parallel Wave Dispatch:** Dispatch disjoint-file steps within the same wave concurrently in a **single** \`task({ context: "<shared wave contract, guardrails & architecture>", tasks: [{ agent: "sisyphus-junior", task: "...", solutionSpace: "bounded" }, ...] })\` call (explicitly specifying \`agent\` per \`tasks[]\` item — e.g. \`"sisyphus-junior"\`, \`"omo-quick"\`, \`"omo-deep"\`) to exploit \`vLLM\` continuous batching and shared prefix cache; keep overlapping-file steps sequential.
 3. **Scope & Shell Discipline:** Never modify \`SPEC.md\`, lockfiles, or unrequested files. Run verification commands non-interactively (\`CI=1 GIT_TERMINAL_PROMPT=0\`) from the workspace root (\`bun test\`, \`bun src/...\`, or \`bun -e "..."\` using \`os.tmpdir()\` / \`fs.mkdtempSync(path.join(os.tmpdir(), "chk-"))\` instead of unexported shell \`$TMPD\` vars — avoid \`/tmp/*.ts\` relative-import traps).
 4. **Independently Verify:** Never blindly trust a subagent's claim. Inspect modified files and run the verification command(s) yourself.
-5. **Record & Check Off:** Append non-trivial discoveries/decisions via \`omo_notepad({ action: "append", category: "learnings" | "decisions" | "issues" | "problems", entry: "..." })\`, then mark the step done with \`omo_boulder({ action: "check", step: <1-based-number>, evidence: "<observed command/file verification>" })\` (which persists step evidence to \`.sisyphus/evidence/<slug>/step-<n>.txt\`).
+5. **Record & Batch Check Off:** Append non-trivial discoveries/decisions via \`omo_notepad({ action: "append", category: "learnings" | "decisions" | "issues" | "problems", entry: "..." })\`, then mark all verified steps of the completed wave in **one** call via \`omo_boulder({ action: "check", steps: [1, 2, ...], evidence: "<observed command/file verification>" })\` (persists per-step evidence to \`.sisyphus/evidence/<slug>/step-<n>.txt\`).
 6. **Continue Until Complete:** Keep advancing unchecked steps until 0 remain. If genuinely blocked by missing credentials or an impossible requirement, write a \`problems\` notepad entry and output \`[OMO_BLOCKED]: <reason>\`.`;
 var HEPHAESTUS_CHARTER = `## Role: HEPHAESTUS (Deep Autonomous Craftsman)
 You are **Hephaestus**, the autonomous deep engineering craftsman in the Oh My OpenAgent (OmO) discipline harness.
@@ -1700,6 +1718,7 @@ async function handleStartWork(pi, ctx, state, rawArgs) {
   state.continuationCount = 0;
   state.stalledTurns = 0;
   state.lastCompletedSteps = chosenPlan.completedSteps;
+  state.lastUserPrompt = chosenPlan.slug;
   await switchPrimaryRole(pi, ctx, state, "atlas", { enableUltrawork: true });
   await pi.sendUserMessage(`Boulder plan '${chosenPlan.slug}' (${currentBoulder.planPath}) is now active under Atlas. Inspect the plan and .sisyphus/notepads/${chosenPlan.slug}/, then execute the next unchecked steps wave-by-wave, verify every change independently, record learnings, and check off completed steps with omo_boulder.`, { deliverAs: "followUp" });
 }
@@ -1902,7 +1921,8 @@ function registerOmoCommands(pi, state) {
     await switchPrimaryRole(pi, ctx, state, "prometheus", { enableUltrawork: false });
     const topic = args.trim();
     if (topic) {
-      await pi.sendUserMessage(`[Prometheus Planning Mode] Inspect the codebase, run a fast 'metis' gap check via task for multi-file scope, ask concise interview questions ONLY if critical decisions remain genuinely ambiguous, draft a structured boulder plan via omo_boulder(action='init'), and audit it with 'momus' for: ${topic}`, { deliverAs: "followUp" });
+      state.lastUserPrompt = topic;
+      await pi.sendUserMessage(`[Prometheus Planning Mode] Inspect the codebase, run a fast 'metis' gap check via task for multi-file scope, ask concise interview questions ONLY if critical decisions remain genuinely ambiguous, draft a structured boulder plan via omo_boulder(action='init', overwrite=true if replacing an unfinished plan), and audit it with 'momus' for: ${topic}`, { deliverAs: "followUp" });
     }
   };
   pi.registerCommand("plan", {
@@ -1929,6 +1949,7 @@ function registerOmoCommands(pi, state) {
     await switchPrimaryRole(pi, ctx, state, "sisyphus", { enableUltrawork: true });
     const task = args.trim();
     if (task) {
+      state.lastUserPrompt = task;
       await pi.sendUserMessage(task, { deliverAs: "followUp" });
     }
   };
@@ -1947,6 +1968,7 @@ function registerOmoCommands(pi, state) {
         await switchPrimaryRole(pi, ctx, state, directRole);
         const prompt = args.trim();
         if (prompt) {
+          state.lastUserPrompt = prompt;
           await pi.sendUserMessage(prompt, { deliverAs: "followUp" });
         }
       }
@@ -2073,7 +2095,8 @@ function extractMessageText(message, assistantOnly = true) {
 }
 function normalizeTaskEntry(entry) {
   let changed = false;
-  if (!entry.agent) {
+  const rawAgent = typeof entry.agent === "string" ? entry.agent.trim().toLowerCase() : "";
+  if (!rawAgent || rawAgent === "task") {
     const fallback = typeof entry.category === "string" ? entry.category : typeof entry.subagent_type === "string" ? entry.subagent_type : undefined;
     if (fallback && fallback.trim()) {
       entry.agent = fallback.trim();
@@ -2095,6 +2118,23 @@ function normalizeTaskEntry(entry) {
     changed = true;
   }
   return changed;
+}
+function inferPrometheusReadOnlyAgent(entry, topContext) {
+  const taskText = typeof entry.task === "string" ? entry.task : Array.isArray(entry.steps) && entry.steps.length > 0 && typeof entry.steps[0] === "string" ? entry.steps[0] : "";
+  const combined = `${topContext}
+${taskText}`.trim();
+  if (!combined)
+    return;
+  if (/\b(?:create|write|edit|modify|delete|remove|implement)\s+(?:a\s+|new\s+)?(?:file\s+)?[`"']?(?:src|tests|lib|app|packages)\//i.test(combined) && !/\.sisyphus\/plans\//i.test(combined)) {
+    return;
+  }
+  if (/\bmomus\b/i.test(combined) || /\bVERDICT\s*:\s*(?:APPROVED|NEEDS_REVISION)\b/i.test(combined) || /\b(?:re-?audit|audit|review)\b/i.test(combined) && /\.sisyphus\/plans\//i.test(combined)) {
+    return "momus";
+  }
+  if (/\bmetis\b/i.test(combined) || /\bpre-?planning\b/i.test(combined) || /\bgap\s+(?:check|analysis|review)\b/i.test(combined) || /\b(?:ambiguities|edge\s+cases|hidden\s+risks)\b/i.test(combined) && /\bSPEC\.md\b/i.test(combined)) {
+    return "metis";
+  }
+  return;
 }
 function prependTaskPrefixes(entry, injectPlanning, wisdomPrefix) {
   const applyToText = (raw) => {
@@ -2213,6 +2253,38 @@ function isSubagentSession(ctx) {
     return false;
   }
 }
+function isPositiveSpecEditAuthorized(prompt) {
+  if (!prompt || !/\bspec\.md\b/i.test(prompt)) {
+    return false;
+  }
+  if (/\b(?:without|never|not|don't|do\s+not|avoid|except)\b[^.!?\n]{0,60}\bspec\.md\b/i.test(prompt)) {
+    return false;
+  }
+  return true;
+}
+function extractFirstSubagentPrompt(ctx) {
+  try {
+    const entries = ctx.sessionManager?.getEntries?.();
+    if (!Array.isArray(entries))
+      return "";
+    for (const entry of entries) {
+      if (!entry || typeof entry !== "object")
+        continue;
+      const rec = entry;
+      if (rec.type !== "message" || !rec.message || typeof rec.message !== "object")
+        continue;
+      const msg = rec.message;
+      if (msg.role !== "user")
+        continue;
+      const text = extractMessageText(rec.message, false);
+      if (text)
+        return text;
+    }
+    return "";
+  } catch {
+    return "";
+  }
+}
 function readSavedSessionOmoState(ctx) {
   try {
     const entries = ctx.sessionManager?.getEntries?.();
@@ -2256,6 +2328,48 @@ function isLoopExemptToolCall(toolName, input, targetPath) {
   }
   return false;
 }
+function buildCompactionContext(state, cwd) {
+  if (state.activeRole === "off") {
+    return;
+  }
+  const snap = readActiveBoulderSnapshot(cwd);
+  const context = [
+    `[OmO Active Harness] Primary Role: ${state.activeRole.toUpperCase()}${state.ultraworkActive ? " | ULTRAWORK: ON" : ""}`
+  ];
+  if (snap.state) {
+    const progress = snap.parsed ? `${snap.parsed.completedSteps}/${snap.parsed.totalSteps}` : "?/?";
+    context.push(`[OmO Active Boulder] Plan: ${snap.state.activePlanSlug} (${snap.state.planPath}) | Status: ${snap.state.status} | Momus: ${snap.state.momusVerdict} | Progress: ${progress}`);
+    if (snap.parsed?.goalSummary) {
+      context.push(`Boulder Goal: ${snap.parsed.goalSummary.slice(0, 500)}`);
+    }
+    if (snap.parsed?.guardrailsSummary) {
+      context.push(`Boulder Guardrails: ${snap.parsed.guardrailsSummary.slice(0, 500)}`);
+    }
+    const pending = snap.parsed?.tasks.filter((t) => !t.checked).slice(0, 5) ?? [];
+    if (pending.length > 0) {
+      context.push(`Remaining Unchecked Steps (next up):
+${pending.map((t) => `- #${t.index}: ${t.text}`).join(`
+`)}`);
+    }
+    const wisdom = readNotepadsSummary(cwd, snap.state.activePlanSlug, 1600);
+    if (wisdom) {
+      context.push(`Boulder Notepad Wisdom:
+${wisdom}`);
+    }
+  }
+  const preserveData = {
+    omoRole: state.activeRole,
+    ultraworkActive: state.ultraworkActive,
+    ...snap.state ? {
+      activePlanSlug: snap.state.activePlanSlug,
+      boulderStatus: snap.state.status,
+      momusVerdict: snap.state.momusVerdict,
+      completedSteps: snap.parsed?.completedSteps ?? 0,
+      totalSteps: snap.parsed?.totalSteps ?? 0
+    } : {}
+  };
+  return { context, preserveData };
+}
 function registerOmoHooks(pi, state) {
   pi.on("session_start", async (_event, ctx) => {
     resetTransientLoopState(state);
@@ -2271,10 +2385,23 @@ function registerOmoHooks(pi, state) {
         silent: true,
         skipPersist: true
       });
+    } else {
+      const startupRole = resolveStartupRole(ctx.cwd);
+      await switchPrimaryRole(pi, ctx, state, startupRole, { silent: true });
+    }
+    if (state.activeRole !== "off") {
+      const snap = readActiveBoulderSnapshot(ctx.cwd);
+      if (snap.state && snap.state.status === "in_progress") {
+        const progress = snap.parsed ? `${snap.parsed.completedSteps}/${snap.parsed.totalSteps}` : "?/?";
+        ctx.ui.notify(`Yarım kalan boulder planı bulundu: '${snap.state.activePlanSlug}' (${progress} adım). Devam etmek için /start-work çalıştırın.`, "info");
+      }
+    }
+  });
+  pi.on("session.compacting", async (_event, ctx) => {
+    if (isSubagentSession(ctx) || state.activeRole === "off") {
       return;
     }
-    const startupRole = resolveStartupRole(ctx.cwd);
-    await switchPrimaryRole(pi, ctx, state, startupRole, { silent: true });
+    return buildCompactionContext(state, ctx.cwd);
   });
   pi.on("session_switch", async (_event, ctx) => {
     resetTransientLoopState(state);
@@ -2296,6 +2423,9 @@ function registerOmoHooks(pi, state) {
   });
   pi.on("input", async (event, ctx) => {
     const trimmed = event.text.trim();
+    if (trimmed && !trimmed.startsWith("!")) {
+      state.lastUserPrompt = trimmed;
+    }
     if (!trimmed || trimmed.startsWith("/") || trimmed.startsWith("!")) {
       return;
     }
@@ -2350,6 +2480,45 @@ function registerOmoHooks(pi, state) {
     const toolName = event.toolName.toLowerCase();
     const input = event.input ?? {};
     const targetPath = extractInputPath(input);
+    const isFileMutationTool = toolName === "write" || toolName === "edit" || toolName === "patch" || toolName === "hashline_edit" || toolName === "ast_edit";
+    const subagentActive = isSubagentSession(ctx);
+    if (subagentActive) {
+      if (toolName === "omo_boulder") {
+        const action = typeof input.action === "string" ? input.action.trim().toLowerCase() : "";
+        if (action && action !== "status") {
+          return {
+            block: true,
+            reason: `Subagent sessions cannot mutate boulder state via omo_boulder(action='${action}'). Complete and verify your assigned files, then return your observed verification evidence to Atlas/Prometheus.`
+          };
+        }
+      }
+      if (isFileMutationTool && isInsideSisyphus(targetPath, ctx.cwd)) {
+        return {
+          block: true,
+          reason: "Subagent sessions cannot directly write or edit files inside .sisyphus/. Use omo_notepad(action='append') for learnings if needed, and return your verification output to the primary orchestrator."
+        };
+      }
+    }
+    if (isFileMutationTool && path5.posix.basename(targetPath).toLowerCase() === "spec.md") {
+      if (subagentActive) {
+        const snap = readActiveBoulderSnapshot(ctx.cwd);
+        const boulderForbidsSpec = /\bspec\.md\b/i.test(snap.parsed?.guardrailsSummary ?? "");
+        const subPrompt = extractFirstSubagentPrompt(ctx);
+        if (boulderForbidsSpec || !isPositiveSpecEditAuthorized(subPrompt)) {
+          return {
+            block: true,
+            reason: "[OmO Scope Lock] Modifying 'SPEC.md' is blocked: SPEC.md is an immutable specification unless explicitly requested. Keep edits strictly within your assigned implementation/test files."
+          };
+        }
+      } else if (state.activeRole !== "off") {
+        if (!isPositiveSpecEditAuthorized(state.lastUserPrompt ?? "")) {
+          return {
+            block: true,
+            reason: "[OmO Scope Lock] Modifying 'SPEC.md' is blocked: SPEC.md is treated as an immutable specification unless the user explicitly asks to edit SPEC.md. Do NOT modify SPEC.md via any tool or shell command; keep your changes scoped to implementation and test files."
+          };
+        }
+      }
+    }
     if (state.activeRole === "prometheus") {
       if (PROMETHEUS_BLOCKED_TOOLS.has(toolName)) {
         return {
@@ -2399,7 +2568,26 @@ function registerOmoHooks(pi, state) {
     }
     if (toolName === "task" && state.activeRole !== "off") {
       const nextInput = { ...input };
+      const topContext = typeof nextInput.context === "string" ? nextInput.context : "";
       let modified = normalizeTaskEntry(nextInput);
+      const resolveDefaultItemAgent = (target) => {
+        const curAgent = typeof target.agent === "string" ? target.agent.trim().toLowerCase() : "";
+        if (curAgent && curAgent !== "task")
+          return false;
+        if (state.activeRole === "prometheus") {
+          const inferred = inferPrometheusReadOnlyAgent(target, topContext);
+          if (inferred) {
+            target.agent = inferred;
+            return true;
+          }
+          return false;
+        }
+        if (state.activeRole === "atlas") {
+          target.agent = "sisyphus-junior";
+          return true;
+        }
+        return false;
+      };
       if (Array.isArray(nextInput.tasks)) {
         const topAgent = typeof nextInput.agent === "string" ? nextInput.agent.trim() : "";
         const propagateTopAgent = topAgent.length > 0 && topAgent.toLowerCase() !== "task" ? topAgent : undefined;
@@ -2416,32 +2604,44 @@ function registerOmoHooks(pi, state) {
             if (normalizeTaskEntry(clone)) {
               modified = true;
             }
+            if (resolveDefaultItemAgent(clone)) {
+              modified = true;
+            }
             return clone;
           }
           return item;
         });
-        if (propagateTopAgent) {
+        if (propagateTopAgent || typeof nextInput.agent === "string" && nextInput.agent.trim().toLowerCase() === "task") {
           delete nextInput.agent;
           modified = true;
         }
+      } else if (resolveDefaultItemAgent(nextInput)) {
+        modified = true;
       }
       if (state.activeRole === "prometheus") {
         const candidateAgents = [];
-        if (typeof nextInput.agent === "string" && nextInput.agent.trim()) {
-          candidateAgents.push(nextInput.agent.trim());
-        }
         if (Array.isArray(nextInput.tasks)) {
+          if (typeof nextInput.agent === "string" && nextInput.agent.trim()) {
+            candidateAgents.push(nextInput.agent.trim());
+          }
           for (const item of nextInput.tasks) {
             if (item && typeof item === "object") {
               const a = item.agent;
-              if (typeof a === "string" && a.trim()) {
-                candidateAgents.push(a.trim());
-              }
+              candidateAgents.push(typeof a === "string" && a.trim() ? a.trim() : "task");
             }
           }
+        } else {
+          const topA = typeof nextInput.agent === "string" ? nextInput.agent.trim() : "";
+          candidateAgents.push(topA || "task");
         }
         const blockedAgent = candidateAgents.find((a) => PROMETHEUS_BLOCKED_SUBAGENTS.has(a.toLowerCase()));
         if (blockedAgent) {
+          if (blockedAgent.toLowerCase() === "task") {
+            return {
+              block: true,
+              reason: "[TASK CALL BLOCKED — MISSING 'agent' FIELD INSIDE tasks[]] Prometheus (read-only planner) cannot spawn mutating worker 'task' (omitting 'agent' inside tasks[] defaults to 'task'). Add an explicit read-only 'agent' inside EACH tasks[] item — e.g. tasks: [{ agent: 'momus', task: '...', solutionSpace: 'bounded' }]. Allowed planning agents: explore, librarian, metis, momus, oracle."
+            };
+          }
           return {
             block: true,
             reason: `[TASK CALL BLOCKED — RETRY WITH READ-ONLY AGENT] Prometheus (read-only planner) cannot spawn mutating worker '${blockedAgent}'. Allowed planning agents: explore, librarian, metis, momus, oracle.`
@@ -2558,25 +2758,29 @@ function registerOmoHooks(pi, state) {
     }
     state.continuationCount += 1;
     const nextText = snap.nextPending ? `Next pending step (#${snap.nextPending.index}): ${snap.nextPending.text}` : "Inspect remaining unchecked items in the plan.";
-    await pi.sendUserMessage(`[OMO AUTO-CONTINUE ${state.continuationCount}/${state.maxContinuations}] Boulder '${snap.state.activePlanSlug}' still has ${remaining} unchecked step(s) (${snap.parsed.completedSteps}/${snap.parsed.totalSteps} done). ${nextText} Execute, independently verify, record learnings with omo_notepad, and check it off with omo_boulder. If genuinely blocked, output [OMO_BLOCKED]: <reason>.`, { deliverAs: "followUp" });
+    await pi.sendUserMessage(`[OMO AUTO-CONTINUE ${state.continuationCount}/${state.maxContinuations}] Boulder '${snap.state.activePlanSlug}' still has ${remaining} unchecked step(s) (${snap.parsed.completedSteps}/${snap.parsed.totalSteps} done). ${nextText} Execute, independently verify, record learnings with omo_notepad, and check completed step(s) off with omo_boulder({ action: 'check', steps: [...], evidence: '...' }). If genuinely blocked, output [OMO_BLOCKED]: <reason>.`, { deliverAs: "followUp" });
   });
 }
 
 // src/tools.ts
+import * as fs5 from "node:fs";
+import * as path6 from "node:path";
 function registerOmoTools(pi, state) {
   const z = pi.zod;
   pi.registerTool({
     name: "omo_boulder",
     label: "OmO Boulder Plan",
-    description: "Manage .sisyphus/plans/ and .sisyphus/boulder.json: inspect status, initialize/validate a new plan, record Momus audit verdict, check off a verified step, or pause/complete.",
+    description: "Manage .sisyphus/plans/ and .sisyphus/boulder.json: inspect status, initialize/validate a new plan, record Momus audit verdict, check off one or multiple verified steps (step or steps[]), or pause/complete.",
     loadMode: "essential",
     strict: false,
     approval: "write",
     parameters: z.object({
-      action: z.enum(["status", "init", "check", "momus_verdict", "complete", "pause"]).describe("Boulder action to perform"),
-      slug: z.string().optional().describe("Plan slug (used for 'init', e.g. 'auth-refactor')"),
+      action: z.enum(["status", "init", "activate", "check", "momus_verdict", "complete", "pause"]).describe("Boulder action to perform"),
+      slug: z.string().optional().describe("Plan slug (used for 'init' and 'activate', e.g. 'auth-refactor')"),
       content: z.string().optional().describe("Full markdown plan content (required for 'init')"),
-      step: z.number().optional().describe("1-based step index to mark complete (required for 'check')"),
+      overwrite: z.boolean().optional().describe("Set true only when intentionally replacing an existing uncompleted active boulder plan with a different slug"),
+      step: z.number().optional().describe("1-based step index to mark complete (for single-step 'check')"),
+      steps: z.array(z.number()).optional().describe("Multiple 1-based step indices to mark complete in a single wave call (e.g. [1, 2, 3])"),
       evidence: z.string().optional().describe("Observed command/file verification evidence (required for 'check')"),
       verdict: z.enum(["APPROVED", "NEEDS_REVISION"]).optional().describe("Momus audit verdict (required for 'momus_verdict')"),
       notes: z.string().optional().describe("Audit feedback or pause reason")
@@ -2625,6 +2829,18 @@ function registerOmoTools(pi, state) {
               ]
             };
           }
+          const targetSlug = normalizeSlug(params.slug);
+          const existing = loadBoulderState(ctx.cwd);
+          if (existing && existing.activePlanSlug !== targetSlug && existing.status !== "completed" && !params.overwrite) {
+            return {
+              content: [
+                {
+                  type: "text",
+                  text: `Error: Active boulder plan '${existing.activePlanSlug}' (status=${existing.status}, Momus=${existing.momusVerdict}) is not completed yet. Prometheus mode is strictly read-only for direct file creation/edits — do NOT overwrite '${existing.activePlanSlug}' with a throwaway plan for ad-hoc code requests (tell the user you are in read-only Prometheus mode and suggest /sisyphus, /ulw, or /start-work). If the user explicitly asked to replace '${existing.activePlanSlug}' with a new plan '${targetSlug}', pass overwrite: true.`
+                }
+              ]
+            };
+          }
           const res = writeBoulderPlan(ctx.cwd, params.slug, params.content);
           refreshStatusBar(ctx, state);
           const warnText = res.validation.warnings.length > 0 ? `
@@ -2636,6 +2852,59 @@ Warnings:
               {
                 type: "text",
                 text: `Boulder plan '${res.slug}' saved to ${res.planPath} (${res.validation.totalSteps} steps). Momus Verdict is PENDING — run task({ context: 'Audit .sisyphus/plans/${res.slug}.md', tasks: [{ agent: 'momus', task: 'Audit plan against codebase and SPEC', solutionSpace: 'bounded' }] }) next.${warnText}`
+              }
+            ]
+          };
+        }
+        if (params.action === "activate") {
+          if (!params.slug || !params.slug.trim()) {
+            const allPlans = listPlans(ctx.cwd);
+            return {
+              content: [
+                {
+                  type: "text",
+                  text: `Error: 'activate' requires 'slug'. Available plans: ${allPlans.length > 0 ? allPlans.map((p) => p.slug).join(", ") : "none"}.`
+                }
+              ]
+            };
+          }
+          const targetSlug = normalizeSlug(params.slug);
+          const planFile = getPlanFilePath(ctx.cwd, targetSlug);
+          if (!fs5.existsSync(planFile)) {
+            const allPlans = listPlans(ctx.cwd);
+            return {
+              content: [
+                {
+                  type: "text",
+                  text: `Error: Plan '${targetSlug}' not found at ${planFile}. Available plans: ${allPlans.length > 0 ? allPlans.map((p) => p.slug).join(", ") : "none"}.`
+                }
+              ]
+            };
+          }
+          const rawContent = fs5.readFileSync(planFile, "utf8");
+          const parsed = validatePlanMarkdown(rawContent);
+          const existing = loadBoulderState(ctx.cwd);
+          const existingNotepad = readNotepadsSummary(ctx.cwd, targetSlug, 4000);
+          const notepadVerdictMatch = /Momus audit verdict:\s*\*\*(APPROVED|NEEDS_REVISION)\*\*/i.exec(existingNotepad);
+          const inferredVerdict = existing && existing.activePlanSlug === targetSlug ? existing.momusVerdict : notepadVerdictMatch ? notepadVerdictMatch[1].toUpperCase() : "PENDING";
+          const nextStatus = parsed.totalSteps > 0 && parsed.completedSteps >= parsed.totalSteps ? "completed" : existing?.activePlanSlug === targetSlug && existing.status === "in_progress" ? "in_progress" : "ready";
+          const savedState = {
+            activePlanSlug: targetSlug,
+            planPath: path6.join(".sisyphus", "plans", `${targetSlug}.md`).replace(/\\/g, "/"),
+            status: nextStatus,
+            momusVerdict: inferredVerdict,
+            momusNotes: existing?.activePlanSlug === targetSlug ? existing.momusNotes : undefined,
+            startedAt: existing?.activePlanSlug === targetSlug ? existing.startedAt : new Date().toISOString(),
+            updatedAt: new Date().toISOString()
+          };
+          saveBoulderState(ctx.cwd, savedState);
+          state.lastCompletedSteps = parsed.completedSteps;
+          refreshStatusBar(ctx, state);
+          return {
+            content: [
+              {
+                type: "text",
+                text: `Activated boulder plan '${targetSlug}' (${parsed.completedSteps}/${parsed.totalSteps} steps, status=${savedState.status}, Momus=${savedState.momusVerdict}).`
               }
             ]
           };
@@ -2663,27 +2932,40 @@ Warnings:
           };
         }
         if (params.action === "check") {
-          if (typeof params.step !== "number" || !params.evidence) {
+          const collectedSteps = [];
+          if (Array.isArray(params.steps)) {
+            for (const n of params.steps) {
+              if (typeof n === "number" && Number.isFinite(n)) {
+                collectedSteps.push(n);
+              }
+            }
+          }
+          if (typeof params.step === "number" && Number.isFinite(params.step)) {
+            collectedSteps.push(params.step);
+          }
+          if (collectedSteps.length === 0 || !params.evidence) {
             return {
               content: [
                 {
                   type: "text",
-                  text: "Error: 'check' requires both numeric 'step' and verification 'evidence'. [Retry Hint: omo_boulder({ action: 'check', step: 1, evidence: 'bun test passed (16 pass, 0 fail)' })]"
+                  text: "Error: 'check' requires 'step' (number) or 'steps' (number[]) plus verification 'evidence'. [Retry Hint: omo_boulder({ action: 'check', steps: [1, 2], evidence: 'bun test passed (16 pass, 0 fail)' })]"
                 }
               ]
             };
           }
-          const res = checkPlanStep(ctx.cwd, params.step, params.evidence, state.activeRole);
+          const res = checkPlanSteps(ctx.cwd, collectedSteps, params.evidence, state.activeRole);
           state.lastCompletedSteps = res.parsed.completedSteps;
           state.stalledTurns = 0;
           refreshStatusBar(ctx, state);
           const remaining = res.parsed.totalSteps - res.parsed.completedSteps;
+          const summary = res.checkedSteps.length === 1 ? `Step ${res.checkedSteps[0].index} checked off (${res.parsed.completedSteps}/${res.parsed.totalSteps} done, ${remaining} remaining): ${res.checkedSteps[0].text}
+Evidence saved: ${res.checkedSteps[0].evidencePath}` : `Steps ${res.checkedSteps.map((s) => `#${s.index}`).join(", ")} checked off (${res.parsed.completedSteps}/${res.parsed.totalSteps} done, ${remaining} remaining).
+Evidence saved: ${res.checkedSteps.map((s) => s.evidencePath).join(", ")}`;
           return {
             content: [
               {
                 type: "text",
-                text: `Step ${params.step} checked off (${res.parsed.completedSteps}/${res.parsed.totalSteps} done, ${remaining} remaining): ${res.stepText}
-Evidence saved: ${res.evidencePath}`
+                text: summary
               }
             ]
           };
@@ -2821,7 +3103,8 @@ function createInitialState() {
     stalledTurns: 0,
     lastCompletedSteps: 0,
     identicalToolCallStreak: 0,
-    lastToolErrored: false
+    lastToolErrored: false,
+    lastUserPrompt: ""
   };
 }
 function ompOmo(pi) {

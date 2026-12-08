@@ -4,9 +4,11 @@ import * as os from "node:os";
 import * as path from "node:path";
 import {
   checkPlanStep,
+  checkPlanSteps,
   getStepEvidenceFilePath,
   loadBoulderState,
   parseMomusVerdictFromText,
+  parsePlanMarkdown,
   setMomusVerdict,
   writeBoulderPlan,
 } from "../src/boulder.ts";
@@ -120,5 +122,38 @@ describe("boulder verdict parser, idempotency, and step evidence", () => {
     expect(rawEvidence).toContain("Step: 1");
     expect(rawEvidence).toContain("Role: atlas");
     expect(rawEvidence).toContain("bun test passed (5 pass, 0 fail)");
+  });
+
+  it("checks off multiple steps atomically in one wave call and saves consolidated learnings", () => {
+    const cwd = makeTempProject();
+    writeBoulderPlan(cwd, "sample-plan", SAMPLE_PLAN);
+
+    const res = checkPlanSteps(cwd, [1, 2], "Wave verified: bun test 10 pass", "atlas");
+    expect(res.parsed.completedSteps).toBe(2);
+    expect(res.parsed.totalSteps).toBe(2);
+    expect(res.state.status).toBe("completed");
+    expect(res.checkedSteps).toHaveLength(2);
+    expect(fs.existsSync(getStepEvidenceFilePath(cwd, "sample-plan", 1))).toBe(true);
+    expect(fs.existsSync(getStepEvidenceFilePath(cwd, "sample-plan", 2))).toBe(true);
+
+    const learnings = readNotepadCategory(cwd, "sample-plan", "learnings");
+    const entryHeaders = learnings.match(/^### \[/gm) ?? [];
+    expect(entryHeaders).toHaveLength(1);
+    expect(learnings).toContain("#1");
+    expect(learnings).toContain("#2");
+    expect(learnings).toContain("Wave verified: bun test 10 pass");
+  });
+
+  it("fails atomically without modifying disk when checkPlanSteps receives any invalid step index", () => {
+    const cwd = makeTempProject();
+    const { planPath } = writeBoulderPlan(cwd, "sample-plan", SAMPLE_PLAN);
+
+    expect(() =>
+      checkPlanSteps(cwd, [1, 99], "Should not partially write step 1", "atlas"),
+    ).toThrow(/Geçersiz adım numarası: 99/);
+
+    const parsedAfterError = parsePlanMarkdown(fs.readFileSync(planPath, "utf8"));
+    expect(parsedAfterError.completedSteps).toBe(0);
+    expect(fs.existsSync(getStepEvidenceFilePath(cwd, "sample-plan", 1))).toBe(false);
   });
 });
